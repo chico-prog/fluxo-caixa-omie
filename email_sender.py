@@ -92,5 +92,15 @@ def enviar_relatorio(caminho_html, resumo_texto, assunto=None, caminho_pdf=None)
             smtp.starttls()
             smtp.login(usuario, senha)
             smtp.sendmail(remetente, destinatarios, msg.as_string())
+    except EmailError:
+        raise
+    except Exception as e:
+        # qualquer erro de rede/SMTP (timeout, conexao recusada, etc) vira
+        # EmailError - achado real, 2026-09-25: um TimeoutError "cru" nao
+        # capturado aqui escapava ate o BackgroundTasks do FastAPI e
+        # aparecia como "Exception in ASGI application" no log, em vez de
+        # cair no tratamento normal de erro (GET /status vira "erro" com
+        # calma, sem exception nao tratada no meio do servidor).
+        raise EmailError(f"falha na conexao/envio SMTP: {e}")
     finally:
         socket.getaddrinfo = _getaddrinfo_original
