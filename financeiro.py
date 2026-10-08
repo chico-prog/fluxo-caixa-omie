@@ -112,12 +112,15 @@ def buscar_saldo_atual(client, n_cod_cc, hoje):
     obrigatorio); pedimos hoje-hoje mas lemos `nSaldoAnterior` (saldo de
     fechamento do dia ANTERIOR ao periodo pedido), nao `nSaldoAtual`.
 
-    Confirmado contra a API real, 2026-09-21: `nSaldoAtual` e sempre o
-    saldo em tempo real de AGORA, independente do periodo pedido (pedir
-    o periodo de ontem nao muda nSaldoAtual) - por isso nao serve pra
-    "saldo de D-1". `nSaldoAnterior` com periodo=hoje e o saldo ja
-    FECHADO de ontem, nao sujeito a lancamentos de hoje ainda nao
-    conciliados - pedido explicito do Chico: saldo = D-1, previsao = D+0."""
+    Confirmado contra a API real (corrigido 2026-10-08): `nSaldoAnterior`
+    e o saldo de fechamento do dia ANTES do inicio do periodo, e
+    `nSaldoAtual` e o saldo de fechamento em dPeriodoFinal. Pedindo o
+    periodo de hoje e lendo nSaldoAnterior, sai o saldo ja FECHADO de
+    ontem (D-1), nao sujeito a lancamentos de hoje ainda nao conciliados
+    - pedido explicito do Chico: saldo = D-1, previsao = D+0. (Uma versao
+    anterior deste comentario dizia que nSaldoAtual era sempre "agora",
+    o que estava errado - o teste original foi numa conta sem movimento
+    nos dois dias testados.)"""
     corpo = client.chamar(
         config.ENDPOINTS["extrato"],
         "ListarExtrato",
