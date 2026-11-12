@@ -28,6 +28,7 @@ Uso:
 import argparse
 import csv
 import html
+import json
 import os
 import sys
 import traceback
@@ -43,6 +44,8 @@ SAIDA_PADRAO = os.path.join("saida", "fluxo_caixa.html")
 LOG_PADRAO = os.path.join("logs", "relatorio_diario.csv")
 PREVISTO_LOG = os.path.join("logs", "previsto_diario.csv")
 DIVERGENCIAS_LOG = os.path.join("logs", "divergencias.csv")
+NOMES_CACHE = os.path.join("logs", "nomes_fornecedores.json")
+_DIAS_SEMANA = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
 _CAMPOS_PREVISTO = ["data", "tipo", "empresa", "codigo_lancamento_omie", "fornecedor", "numero_documento", "categoria", "valor"]
 
 
@@ -222,22 +225,257 @@ def _linhas_horizonte(periodo, nomes_empresas):
     return "\n".join(linhas)
 
 
-def _linhas_consolidado_grupo(periodo, nomes_empresas):
+def _parse_data(s):
+    try:
+        return datetime.strptime(s, "%d/%m/%Y").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _carregar_cache_nomes(empresa):
+    """Nomes de fornecedor/cliente ja resolvidos em execucoes anteriores
+    (codigo Omie -> nome), por empresa - evita uma chamada ConsultarCliente
+    por fornecedor a cada execucao, ja que agora o relatorio abre o nome
+    de todos os titulos dos proximos dias e dos atrasados (centenas)."""
+    try:
+        with open(NOMES_CACHE, encoding="utf-8") as f:
+            bruto = json.load(f).get(empresa, {})
+    except (OSError, ValueError):
+        return {}
+    cache = {}
+    for k, v in bruto.items():
+        try:
+            cache[int(k)] = v
+        except ValueError:
+            continue
+    return cache
+
+
+def _salvar_cache_nomes(caches_por_empresa):
+    """Grava no disco so os nomes realmente resolvidos (nao o codigo
+    usado como reserva quando a consulta falha)."""
+    try:
+        with open(NOMES_CACHE, encoding="utf-8") as f:
+            total = json.load(f)
+    except (OSError, ValueError):
+        total = {}
+    for empresa, cache in caches_por_empresa.items():
+        atual = total.setdefault(empresa, {})
+        for codigo, nome in cache.items():
+            if nome and nome != str(codigo):
+                atual[str(codigo)] = nome
+    os.makedirs(os.path.dirname(NOMES_CACHE) or ".", exist_ok=True)
+    with open(NOMES_CACHE, "w", encoding="utf-8") as f:
+        json.dump(total, f, ensure_ascii=False)
+
+
+def _agrupar_fornecedor(itens):
+    """Soma os titulos por fornecedor/cliente (varias empresas e categorias
+    podem aparecer no mesmo nome) - maior valor primeiro."""
+    grupos = {}
+    for it in itens:
+        g = grupos.setdefault(it["fornecedor"], {
+            "fornecedor": it["fornecedor"], "valor": 0.0, "qtd": 0,
+            "empresas": set(), "categorias": set(), "desde": None,
+        })
+        g["valor"] += it["valor"] or 0
+        g["qtd"] += 1
+        g["empresas"].add(it["empresa"])
+        g["categorias"].add(it["categoria"])
+        dt = _parse_data(it.get("previsao"))
+        if dt and (g["desde"] is None or dt < g["desde"]):
+            g["desde"] = dt
+    return sorted(grupos.values(), key=lambda g: -g["valor"])
+
+
+def _painel_fornecedores(titulo, itens, mostrar_desde=False):
+    """Painel (lista de fornecedores/clientes com valor) usado nas linhas
+    que se abrem ao clicar - um dia da projecao ou uma empresa em atraso."""
+    if not itens:
+        return (
+            f'<div class="painel"><div class="painel-head"><span>{_esc(titulo)}</span><span class="pv dash">—</span></div>'
+            '<div class="list-empty">Nada previsto.</div></div>'
+        )
+    total = sum(i["valor"] or 0 for i in itens)
+    linhas = []
+    for g in _agrupar_fornecedor(itens):
+        cats = sorted(g["categorias"])
+        cat_txt = cats[0] if len(cats) == 1 else f"{cats[0]} +{len(cats) - 1}"
+        partes = [" / ".join(sorted(g["empresas"])), cat_txt]
+        if g["qtd"] > 1:
+            partes.append(f'{g["qtd"]} títulos')
+        if mostrar_desde and g["desde"]:
+            partes.append("desde " + g["desde"].strftime("%d/%m/%Y"))
+        linhas.append(
+            f'<div class="list-row"><span class="quem">{_esc(g["fornecedor"])}'
+            f'<span class="cat">{_esc(" · ".join(partes))}</span></span>'
+            f'<span class="val">{_fmt(g["valor"])}</span></div>'
+        )
+    return (
+        f'<div class="painel"><div class="painel-head"><span>{_esc(titulo)} · {len(itens)} título(s)</span>'
+        f'<span class="pv">{_fmt(total)}</span></div><div class="painel-corpo">' + "\n".join(linhas) + "</div></div>"
+    )
+
+
+def _linhas_consolidado_grupo(periodo, nomes_empresas, detalhe_dia=None):
     """Uma linha por dia com Pagar/Receber/Saldo projetado somados de
-    TODAS as empresas do grupo - visao unica do caixa consolidado."""
+    TODAS as empresas do grupo - visao unica do caixa consolidado. Com
+    detalhe_dia ({"pagar": {data: [itens]}, "receber": {...}}), cada dia
+    que tem titulos vira clicavel e abre, logo abaixo, a lista por
+    fornecedor/cliente (pagar e receber lado a lado)."""
+    detalhe_dia = detalhe_dia or {"pagar": {}, "receber": {}}
     linhas = []
     n_dias = len(next(iter(periodo.values()))["dias"])
     for i in range(n_dias):
         dia_ref = periodo[nomes_empresas[0]]["dias"][i]
+        data = dia_ref["data"]
         pagar = sum(periodo[nome]["dias"][i]["a_pagar"] for nome in nomes_empresas)
         receber = sum(periodo[nome]["dias"][i]["a_receber"] for nome in nomes_empresas)
         saldo = sum(periodo[nome]["dias"][i]["saldo_projetado"] for nome in nomes_empresas)
         classe = ' class="neg"' if saldo < 0 else ""
+        dt = _parse_data(data)
+        semana = f' <span class="dsem">{_DIAS_SEMANA[dt.weekday()]}</span>' if dt else ""
+        its_p = detalhe_dia["pagar"].get(data, [])
+        its_r = detalhe_dia["receber"].get(data, [])
+        valores = f'<td>{_fmt(pagar)}</td><td>{_fmt(receber)}</td><td{classe}>{_fmt(saldo)}</td>'
+        if not (its_p or its_r):
+            linhas.append(f'<tr><td>{data}{semana}</td>{valores}</tr>')
+            continue
+        alvo = "det-" + data.replace("/", "-")
+        botao = (
+            f'<label class="dia-btn"><input type="checkbox" class="chk" aria-label="Ver fornecedores de {data}">'
+            f'<span class="chev">▸</span>{data}{semana}</label>'
+        )
+        linhas.append(f'<tr class="toggle-linha" data-alvo="{alvo}"><td>{botao}</td>{valores}</tr>')
         linhas.append(
-            f'<tr><td>{dia_ref["data"]}</td><td>{_fmt(pagar)}</td>'
-            f'<td>{_fmt(receber)}</td><td{classe}>{_fmt(saldo)}</td></tr>'
+            f'<tr class="detalhe" id="{alvo}"><td colspan="4"><div class="painel-grid">'
+            f'{_painel_fornecedores("A pagar em " + data[:5], its_p)}'
+            f'{_painel_fornecedores("A receber em " + data[:5], its_r)}'
+            "</div></td></tr>"
         )
     return "\n".join(linhas)
+
+
+_TIPOS_DOC_LOJA = ("CRC", "CRD", "PIX", "DIN", "CRT")
+
+
+def _eh_venda_loja(t):
+    """Venda de loja (cupom NFC-e pago em cartao/PIX/dinheiro, importada do
+    PDV): fica 'em aberto' no Omie so por falta de baixa/conciliacao e nao
+    tem cliente a cobrar. Achado real (2026-11-11): eram ~2.260 titulos
+    (R$ 141 mil) inflando o 'a receber em atraso' da Matriz - o painel do
+    Omie nao conta esses."""
+    return t.get("codigo_tipo_documento") in _TIPOS_DOC_LOJA and t.get("id_origem") == "APIR"
+
+
+def _celula_atraso(itens, hoje, loja=None):
+    """`loja` = (qtd, valor) das vendas de loja sem baixa, mostradas a parte
+    e FORA do total da celula."""
+    nota_loja = ""
+    if loja and loja[0]:
+        nota_loja = (
+            f'<div class="s">+ {loja[0]} venda(s) de loja (cartão/PIX) sem baixa, '
+            f'{_fmt(loja[1])} — fora do total</div>'
+        )
+    if not itens:
+        return f'<td class="dash">—{nota_loja}</td>' if nota_loja else '<td class="dash">—</td>'
+    total = sum(i["valor"] or 0 for i in itens)
+    datas = [d for d in (_parse_data(i.get("previsao")) for i in itens) if d]
+    mais_antigo = f" · mais antigo há {(hoje - min(datas)).days} dias" if datas else ""
+    return (
+        f'<td><div class="v">{_fmt(total)}</div>'
+        f'<div class="s">{len(itens)} título(s){mais_antigo}</div>{nota_loja}</td>'
+    )
+
+
+def _linhas_atrasados(atrasados, nomes_empresas, hoje):
+    """Uma linha por empresa com o A PAGAR e o A RECEBER em atraso (titulo
+    em aberto com data de previsao anterior a hoje - o mesmo criterio do
+    status ATRASADO do Omie). Clicando na empresa abre a lista por
+    fornecedor/cliente. Fecha com o total do grupo."""
+    linhas = []
+    tot_p, tot_r, n_p, n_r = 0.0, 0.0, 0, 0
+    n_loja, tot_loja = 0, 0.0
+    for nome in nomes_empresas:
+        its_p = atrasados.get(nome, {}).get("pagar", [])
+        todos_r = atrasados.get(nome, {}).get("receber", [])
+        its_r = [i for i in todos_r if not i.get("loja")]
+        its_loja = [i for i in todos_r if i.get("loja")]
+        tot_p += sum(i["valor"] or 0 for i in its_p)
+        tot_r += sum(i["valor"] or 0 for i in its_r)
+        n_p += len(its_p)
+        n_r += len(its_r)
+        n_loja += len(its_loja)
+        tot_loja += sum(i["valor"] or 0 for i in its_loja)
+        loja = (len(its_loja), sum(i["valor"] or 0 for i in its_loja))
+        celulas = f'{_celula_atraso(its_p, hoje)}{_celula_atraso(its_r, hoje, loja)}'
+        if not (its_p or its_r):
+            linhas.append(f'<tr><td>{_esc(nome)}</td>{celulas}</tr>')
+            continue
+        alvo = "atr-" + "".join(c if c.isalnum() else "-" for c in nome)
+        botao = (
+            f'<label class="dia-btn"><input type="checkbox" class="chk" aria-label="Ver fornecedores de {_esc(nome)}">'
+            f'<span class="chev">▸</span>{_esc(nome)}</label>'
+        )
+        linhas.append(f'<tr class="toggle-linha" data-alvo="{alvo}"><td>{botao}</td>{celulas}</tr>')
+        linhas.append(
+            f'<tr class="detalhe" id="{alvo}"><td colspan="3"><div class="painel-grid">'
+            f'{_painel_fornecedores("A pagar em atraso", its_p, mostrar_desde=True)}'
+            f'{_painel_fornecedores("A receber em atraso", its_r, mostrar_desde=True)}'
+            "</div></td></tr>"
+        )
+    linhas.append(
+        f'<tr class="total"><td>Total do grupo</td>'
+        f'<td><div class="v">{_fmt(tot_p)}</div><div class="s">{n_p} título(s)</div></td>'
+        f'<td><div class="v">{_fmt(tot_r)}</div><div class="s">{n_r} título(s)</div>'
+        + (f'<div class="s">+ {n_loja} venda(s) de loja sem baixa, {_fmt(tot_loja)} — fora do total</div>' if n_loja else "")
+        + "</td></tr>"
+    )
+    return "\n".join(linhas)
+
+
+CSS_EXTRA = """
+  .dica{font-size:12.5px; color:var(--ink-muted); margin:-4px 0 12px;}
+  .dia-btn{all:unset; cursor:pointer; display:inline-flex; align-items:center; gap:7px; font:inherit; color:inherit;}
+  .chk{position:absolute; opacity:0; width:1px; height:1px; margin:0;}
+  .dia-btn:has(.chk:focus-visible){outline:2px solid var(--accent); outline-offset:3px; border-radius:4px;}
+  .chev{display:inline-block; width:10px; font-size:10px; color:var(--accent); transition:transform .15s;}
+  tr.toggle-linha{cursor:pointer;}
+  tr.toggle-linha:hover td{background:var(--accent-soft);}
+  tr.toggle-linha:has(.chk:checked) .chev{transform:rotate(90deg);}
+  tr.toggle-linha:has(.chk:checked) td{background:var(--accent-soft);}
+  .dsem{font-family:"IBM Plex Sans", sans-serif; font-size:10.5px; color:var(--ink-faint); text-transform:uppercase; letter-spacing:.04em;}
+  tr.detalhe{display:none;}
+  tr.toggle-linha:has(.chk:checked) + tr.detalhe{display:table-row;}
+  table.horizon tr.detalhe > td, table.atraso tr.detalhe > td{padding:14px 18px 18px; background:var(--surface-2); text-align:left; font-family:"IBM Plex Sans", sans-serif; white-space:normal; color:var(--ink);}
+  .painel-grid{display:grid; grid-template-columns:1fr 1fr; gap:16px;}
+  .painel{background:var(--surface); border:1px solid var(--line); border-radius:8px; overflow:hidden;}
+  .painel-head{display:flex; justify-content:space-between; align-items:baseline; gap:12px; padding:9px 14px; background:var(--surface); border-bottom:1px solid var(--line); font-size:11.5px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; color:var(--ink-muted);}
+  .painel-head .pv{font-family:"IBM Plex Mono", monospace; font-size:12.5px; color:var(--ink); letter-spacing:0;}
+  .painel-corpo{max-height:340px; overflow-y:auto;}
+  .painel .list-row{padding:6px 14px; border-top:1px solid var(--line);}
+  .painel .list-row:first-child{border-top:none;}
+  table.atraso{margin-bottom:34px;}
+  table.atraso th, table.atraso td{text-align:right;}
+  table.atraso th:first-child, table.atraso td:first-child{text-align:left; font-family:"IBM Plex Sans", sans-serif; font-size:13.5px; color:var(--ink);}
+  table.atraso td .v{font-family:"IBM Plex Mono", monospace; font-variant-numeric:tabular-nums; font-weight:600; color:var(--critical);}
+  table.atraso td .s{font-family:"IBM Plex Sans", sans-serif; font-size:10.5px; color:var(--ink-faint); margin-top:2px;}
+  table.atraso tr.total td{border-top:2px solid var(--line-strong); font-weight:700; background:var(--surface-2);}
+  @media (max-width:760px){ .painel-grid{grid-template-columns:1fr;} }
+  @media print{ .chev{display:none;} .dica{display:none;} }
+"""
+
+JS_TOGGLE = """
+(function () {
+  document.querySelectorAll("tr.toggle-linha").forEach(function (linha) {
+    linha.addEventListener("click", function (e) {
+      if (e.target.closest("label")) return;
+      var c = linha.querySelector(".chk");
+      if (c) c.checked = !c.checked;
+    });
+  });
+})();
+"""
 
 
 TEMPLATE = """<!doctype html>
@@ -365,6 +603,7 @@ TEMPLATE = """<!doctype html>
     box-shadow:0 2px 10px rgba(0,0,0,.18);
   }}
   .print-btn:hover{{ filter:brightness(1.08); }}
+{css_extra}
   @media print{{
     @page{{ size:A4 landscape; margin:10mm; }}
     :root{{
@@ -394,14 +633,6 @@ TEMPLATE = """<!doctype html>
     th{{padding:5px 8px 4px; font-size:8.5px;}}
     td{{padding:5px 8px; font-size:10px;}}
     .empresa-totais{{font-size:10.5px; gap:14px;}}
-    /* table.horizon (16 colunas: Dia + 5 empresas x Pagar/Receber/Saldo)
-       nao tinha table-layout:fixed - crescia livre pro tamanho do
-       conteudo (por isso rolava na tela) e isso vazava pra fora da
-       pagina no PDF, cortando dado de verdade (achado real, 2026-09-22).
-       IMPORTANTE: font-size tem que mirar TH/TD direto, nao a <table> -
-       o CSS de tela ja define font-size em cada td/th, entao um
-       font-size na <table> nunca chega por heranca (outro achado real
-       da mesma sessao de debug). */
     table.horizon{{table-layout:fixed;}}
     table.horizon th, table.horizon td{{font-size:8px !important; padding:2px 3px; overflow:hidden;}}
     table.bordero td:nth-child(3), table.bordero td:nth-child(4){{white-space:normal;}}
@@ -441,6 +672,17 @@ TEMPLATE = """<!doctype html>
     <div class="kpi{kpi_proj_classe}"><div class="label">Saldo projetado</div><div class="value">{projetado_total}</div><div class="hint">{n_negativas_texto}</div></div>
   </div>
 
+  <div class="section-title">Em atraso — a pagar e a receber, por empresa</div>
+  <p class="dica">Títulos em aberto com previsão anterior a hoje (não entram na projeção abaixo). Pagamento parcial entra só pelo saldo que falta; vendas de loja (cartão/PIX) sem baixa aparecem à parte. Clique na empresa para ver os fornecedores e clientes.</p>
+  <div class="tablewrap">
+  <table class="atraso">
+    <thead><tr><th>Empresa</th><th>A pagar em atraso</th><th>A receber em atraso</th></tr></thead>
+    <tbody>
+{linhas_atrasados}
+    </tbody>
+  </table>
+  </div>
+
 {blocos_empresa}
 
   <div class="section-title">Detalhamento de hoje, por fornecedor/cliente</div>
@@ -457,6 +699,7 @@ TEMPLATE = """<!doctype html>
   </div>
 
   <div class="section-title">Situação consolidada do grupo (acumulada)</div>
+  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber.</p>
   <div class="tablewrap">
   <table class="horizon">
     <thead><tr><th>Dia</th><th>A pagar</th><th>A receber</th><th>Saldo projetado</th></tr></thead>
@@ -507,6 +750,7 @@ TEMPLATE = """<!doctype html>
   </footer>
 
 </div>
+<script>{js_toggle}</script>
 </body>
 </html>
 """
@@ -525,15 +769,9 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
     (pagar/receber/projetado) = D+0 (hoje). O horizonte acumulado comeca
     em D+0 (hoje) e vai ate D+horizonte_dias-1.
 
-    rastrear_divergencias=False pula o log de previsto (logs/
-    previsto_diario.csv) e a comparacao contra o realizado - usado nesta
-    copia (servico Render) porque o disco nao e persistente aqui, entao
-    o log nunca sobrevive de um dia pro outro mesmo (ver README.md); sem
-    isso o quadro "Divergencias de ontem" sempre sairia vazio do mesmo
-    jeito, so que gastando chamadas extras de API no Omie (buscar
-    movimentos baixados) a toa. Decisao de 2026-09-21, pra reduzir carga
-    na API depois de testes que sobrecarregaram o Omie com disparos
-    simultaneos."""
+    rastrear_divergencias=False pula o log de previsto (logs/previsto_diario.csv)
+    e o quadro "Divergencias de ontem" - usado no site da nuvem, que nao tem
+    disco persistente."""
     entidades = config.entidades_configuradas()
     if not entidades:
         raise RuntimeError("nenhuma conta com credenciais preenchidas no .env")
@@ -562,16 +800,14 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
         entre empresas (ver ThreadPoolExecutor abaixo), ja que cada uma
         bate numa conta Omie diferente (credenciais separadas) e nao tem
         NENHUMA dependencia entre si. Motivo: em serie, a extracao
-        completa (5 empresas) passou de 8 minutos no Render (achado
-        real, 2026-09-25) e o proprio Render reiniciou o servico no meio
-        do processamento, antes de terminar - e-mail nunca saiu. Em
-        paralelo, o tempo total fica perto do tempo da empresa MAIS
-        LENTA, nao da soma de todas."""
+        completa (5 empresas) passou de 8 minutos no servico na nuvem
+        (achado real, 2026-09-25). Em paralelo, o tempo total fica perto
+        do tempo da empresa MAIS LENTA, nao da soma de todas."""
         nome = ent["nome"]
         print(f"--- {nome} ---")
         dados = financeiro.coletar_dados_empresa(ent)
         client = dados["client"]
-        cache_fornecedor = {}
+        cache_fornecedor = _carregar_cache_nomes(nome)
         banco_por_ncc = {c["nCodCC"]: config.BANCOS.get(c.get("codigo_banco"), c.get("codigo_banco")) for c in dados["contas"]}
         contas_correntes_desc = {c["nCodCC"]: c.get("descricao", "") for c in dados["contas"]}
 
@@ -663,6 +899,31 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
                     "categoria": categoria_desc, "valor": valor,
                 })
 
+        # Detalhe por fornecedor/cliente dos dias do horizonte (linha clicavel
+        # na projecao consolidada) e dos titulos em atraso (previsao < hoje).
+        datas_horizonte_set = set(datas_horizonte)
+        detalhe_dia = {"pagar": {}, "receber": {}}
+        atrasados_empresa = {"pagar": [], "receber": []}
+        for tipo, abertos in (("pagar", dados["pagar_abertos"]), ("receber", dados["receber_abertos"])):
+            for t in abertos:
+                d = t.get("data_previsao")
+                if d in datas_horizonte_set:
+                    destino = detalhe_dia[tipo].setdefault(d, [])
+                else:
+                    dt = _parse_data(d)
+                    if not dt or dt >= hoje:
+                        continue
+                    destino = atrasados_empresa[tipo]
+                categoria = dados["categorias_por_codigo"].get(t.get("codigo_categoria") or "", {})
+                destino.append({
+                    "empresa": nome,
+                    "fornecedor": financeiro.resolver_nome_fornecedor(client, t.get("codigo_cliente_fornecedor"), cache_fornecedor),
+                    "categoria": categoria.get("descricao") or t.get("codigo_categoria") or "(sem categoria)",
+                    "valor": t.get("valor_documento") or 0,
+                    "previsao": d,
+                    "loja": _eh_venda_loja(t),
+                })
+
         divergencias_empresa = []
         previsto_ontem_empresa = previsto_ontem_por_empresa.get(nome)
         if previsto_ontem_empresa:
@@ -718,11 +979,21 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
             "previsto_hoje": previsto_hoje_empresa,
             "divergencias": divergencias_empresa,
             "periodo": {"saldo_inicial": saldo_empresa, "dias": dias_linha},
+            "detalhe_dia": detalhe_dia,
+            "atrasados": atrasados_empresa,
+            "cache_nomes": cache_fornecedor,
         }
 
     with ThreadPoolExecutor(max_workers=len(entidades)) as executor:
         resultados = list(executor.map(_processar_empresa, entidades))
 
+    try:
+        _salvar_cache_nomes({r["nome"]: r["cache_nomes"] for r in resultados})
+    except OSError as e:
+        print(f"  [AVISO] nao consegui gravar o cache de nomes ({e})")
+
+    atrasados = {}
+    detalhe_dia_grupo = {"pagar": {}, "receber": {}}
     for r in resultados:
         nome = r["nome"]
         totais_por_empresa[nome] = r["totais"]
@@ -734,6 +1005,10 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
         previsto_hoje.extend(r["previsto_hoje"])
         divergencias_ontem.extend(r["divergencias"])
         periodo[nome] = r["periodo"]
+        atrasados[nome] = r["atrasados"]
+        for tipo in ("pagar", "receber"):
+            for d, itens_dia in r["detalhe_dia"][tipo].items():
+                detalhe_dia_grupo[tipo].setdefault(d, []).extend(itens_dia)
         for div in r["divergencias"]:
             _log(DIVERGENCIAS_LOG, {
                 "data": div["data"], "tipo": div["tipo"], "empresa": div["empresa"],
@@ -750,7 +1025,8 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
     horizon_cabecalho = "".join(f'<th colspan="3">{_esc(n)}</th>' for n in nomes_empresas)
     horizon_subcabecalho = "<th>Pagar</th><th>Receber</th><th>Saldo</th>" * len(nomes_empresas)
     linhas_horizonte = _linhas_horizonte(periodo, nomes_empresas)
-    linhas_consolidado = _linhas_consolidado_grupo(periodo, nomes_empresas)
+    linhas_consolidado = _linhas_consolidado_grupo(periodo, nomes_empresas, detalhe_dia_grupo)
+    linhas_atrasados = _linhas_atrasados(atrasados, nomes_empresas, hoje)
 
     saldo_total = sum(t["saldo_atual_omie"] for t in totais_por_empresa.values())
     pagar_total = sum(t["a_pagar_previsto"] for t in totais_por_empresa.values())
@@ -781,6 +1057,9 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
         horizon_subcabecalho=horizon_subcabecalho,
         linhas_horizonte=linhas_horizonte,
         linhas_consolidado=linhas_consolidado,
+        linhas_atrasados=linhas_atrasados,
+        css_extra=CSS_EXTRA,
+        js_toggle=JS_TOGGLE,
         linhas_bordero=_linhas_bordero(bordero_pagar),
         linhas_divergencias=linhas_divergencias,
     )

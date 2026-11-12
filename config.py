@@ -28,6 +28,7 @@ ENDPOINTS = {
     "extrato": f"{BASE_URL}/financas/extrato/",
     "nfe_consultar": f"{BASE_URL}/produtos/nfconsultar/",
     "cupom_fiscal": f"{BASE_URL}/produtos/cupomfiscalconsultar/",
+    "pedido_venda": f"{BASE_URL}/produtos/pedido/",
     "produtos": f"{BASE_URL}/geral/produtos/",
     "malha": f"{BASE_URL}/geral/malha/",
     "estoque_consulta": f"{BASE_URL}/estoque/consulta/",

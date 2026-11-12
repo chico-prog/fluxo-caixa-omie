@@ -231,7 +231,43 @@ def buscar_titulos_abertos(client, tipo, status="EMABERTO"):
         if pagina >= total_paginas:
             break
         pagina += 1
+    if status == "EMABERTO":
+        # Achado real (2026-10-27): o filtro EMABERTO as vezes devolve titulo
+        # ja quitado (ex.: BC Alimentos/Pura Fruta, R$233.980,11, status
+        # RECEBIDO) - aparecia como atrasado. Tira o que nao esta em aberto.
+        titulos = [t for t in titulos if t.get("status_titulo") not in ("RECEBIDO", "PAGO", "LIQUIDADO", "CANCELADO")]
+        _usar_saldo_dos_parciais(client, tipo, titulos)
     return titulos
+
+
+def _usar_saldo_dos_parciais(client, tipo, titulos):
+    """Achado real (2026-11-11): titulo PAGTO PARCIAL vem da listagem com o
+    valor CHEIO do documento (ex.: NF 23538 da Pura Fruta, R$233.980,11, dos
+    quais R$175.485,09 ja pagos) - o relatorio somava o cheio como se nada
+    tivesse sido pago (atraso, projecao e ate o borderô). O saldo que falta
+    vem de ListarMovimentos (resumo.nValAberto). Troca valor_documento pelo
+    saldo e guarda o original em valor_documento_original. Se a consulta
+    falhar, mantem o valor cheio (melhor superestimar que sumir com o titulo)."""
+    natureza = "R" if tipo == "receber" else "P"
+    for t in titulos:
+        if t.get("status_titulo") != "PAGTO PARCIAL":
+            continue
+        cod = t.get("codigo_lancamento_omie")
+        try:
+            r = client.chamar(
+                config.ENDPOINTS["mf"], "ListarMovimentos",
+                {"nPagina": 1, "nRegPorPagina": 20, "cNatureza": natureza, "nCodTitulo": cod},
+            )
+        except OmieError as e:
+            print(f"  [AVISO] saldo do titulo parcial {cod} nao consultado ({e}); mantendo valor cheio")
+            continue
+        for m in r.get("movimentos", []):
+            if m.get("detalhes", {}).get("nCodTitulo") == cod:
+                aberto = (m.get("resumo") or {}).get("nValAberto")
+                if aberto is not None:
+                    t["valor_documento_original"] = t.get("valor_documento")
+                    t["valor_documento"] = float(aberto)
+                break
 
 
 def resolver_nome_fornecedor(client, codigo_cliente_fornecedor, cache):
