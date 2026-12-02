@@ -274,8 +274,9 @@ def _agrupar_fornecedor(itens):
     podem aparecer no mesmo nome) - maior valor primeiro."""
     grupos = {}
     for it in itens:
-        g = grupos.setdefault(it["fornecedor"], {
-            "fornecedor": it["fornecedor"], "valor": 0.0, "qtd": 0,
+        nome = it["fornecedor"]
+        g = grupos.setdefault(nome, {
+            "fornecedor": nome, "valor": 0.0, "qtd": 0,
             "empresas": set(), "categorias": set(), "desde": None,
         })
         g["valor"] += it["valor"] or 0
@@ -332,21 +333,23 @@ def _linhas_consolidado_grupo(periodo, nomes_empresas, detalhe_dia=None):
         pagar = sum(periodo[nome]["dias"][i]["a_pagar"] for nome in nomes_empresas)
         receber = sum(periodo[nome]["dias"][i]["a_receber"] for nome in nomes_empresas)
         saldo = sum(periodo[nome]["dias"][i]["saldo_projetado"] for nome in nomes_empresas)
-        classe = ' class="neg"' if saldo < 0 else ""
+        classe = "cs neg" if saldo < 0 else "cs"
         dt = _parse_data(data)
         semana = f' <span class="dsem">{_DIAS_SEMANA[dt.weekday()]}</span>' if dt else ""
         its_p = detalhe_dia["pagar"].get(data, [])
         its_r = detalhe_dia["receber"].get(data, [])
-        valores = f'<td>{_fmt(pagar)}</td><td>{_fmt(receber)}</td><td{classe}>{_fmt(saldo)}</td>'
+        # classes cp/cr/cs e data-dia: o filtro por cliente/fornecedor (JS_FILTRO)
+        # recalcula essas celulas dia a dia
+        valores = f'<td class="cp">{_fmt(pagar)}</td><td class="cr">{_fmt(receber)}</td><td class="{classe}">{_fmt(saldo)}</td>'
         if not (its_p or its_r):
-            linhas.append(f'<tr><td>{data}{semana}</td>{valores}</tr>')
+            linhas.append(f'<tr data-dia="{data}"><td>{data}{semana}</td>{valores}</tr>')
             continue
         alvo = "det-" + data.replace("/", "-")
         botao = (
             f'<label class="dia-btn"><input type="checkbox" class="chk" aria-label="Ver fornecedores de {data}">'
             f'<span class="chev">▸</span>{data}{semana}</label>'
         )
-        linhas.append(f'<tr class="toggle-linha" data-alvo="{alvo}"><td>{botao}</td>{valores}</tr>')
+        linhas.append(f'<tr class="toggle-linha" data-alvo="{alvo}" data-dia="{data}"><td>{botao}</td>{valores}</tr>')
         linhas.append(
             f'<tr class="detalhe" id="{alvo}"><td colspan="4"><div class="painel-grid">'
             f'{_painel_fornecedores("A pagar em " + data[:5], its_p)}'
@@ -354,6 +357,22 @@ def _linhas_consolidado_grupo(periodo, nomes_empresas, detalhe_dia=None):
             "</div></td></tr>"
         )
     return "\n".join(linhas)
+
+
+def _dados_filtro(detalhe_dia):
+    """JSON (dentro de <script type="application/json">) com, por dia, os
+    fornecedores/clientes e o valor (somado por nome) - e o que o filtro da
+    tabela consolidada le pra recalcular A pagar / A receber de um nome so."""
+    saida = {}
+    for tipo, chave in (("pagar", "p"), ("receber", "r")):
+        for data, itens in detalhe_dia[tipo].items():
+            soma = {}
+            for it in itens:
+                nome = it["fornecedor"]
+                soma[nome] = soma.get(nome, 0.0) + (it["valor"] or 0)
+            saida.setdefault(data, {"p": [], "r": []})[chave] = [[n, round(v, 2)] for n, v in sorted(soma.items())]
+    # "</" dentro do JSON fecharia a tag <script> antes da hora
+    return json.dumps(saida, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
 
 _TIPOS_DOC_LOJA = ("CRC", "CRD", "PIX", "DIN", "CRT")
@@ -368,24 +387,49 @@ def _eh_venda_loja(t):
     return t.get("codigo_tipo_documento") in _TIPOS_DOC_LOJA and t.get("id_origem") == "APIR"
 
 
-def _celula_atraso(itens, hoje, loja=None):
+def _celula_atraso(itens, hoje, loja=None, classe=""):
     """`loja` = (qtd, valor) das vendas de loja sem baixa, mostradas a parte
-    e FORA do total da celula."""
+    e FORA do total da celula. `classe` (ap/ar) marca a celula pro filtro por
+    cliente/fornecedor (JS_FILTRO_ATRASO) recalcular."""
     nota_loja = ""
     if loja and loja[0]:
         nota_loja = (
-            f'<div class="s">+ {loja[0]} venda(s) de loja (cartão/PIX) sem baixa, '
+            f'<div class="s loja-nota">+ {loja[0]} venda(s) de loja (cartão/PIX) sem baixa, '
             f'{_fmt(loja[1])} — fora do total</div>'
         )
     if not itens:
-        return f'<td class="dash">—{nota_loja}</td>' if nota_loja else '<td class="dash">—</td>'
+        return f'<td class="dash {classe}">—{nota_loja}</td>'
     total = sum(i["valor"] or 0 for i in itens)
     datas = [d for d in (_parse_data(i.get("previsao")) for i in itens) if d]
     mais_antigo = f" · mais antigo há {(hoje - min(datas)).days} dias" if datas else ""
     return (
-        f'<td><div class="v">{_fmt(total)}</div>'
+        f'<td class="{classe}"><div class="v">{_fmt(total)}</div>'
         f'<div class="s">{len(itens)} título(s){mais_antigo}</div>{nota_loja}</td>'
     )
+
+
+def _dados_filtro_atraso(atrasados, nomes_empresas, hoje):
+    """JSON pro filtro da tabela de atrasos: por empresa, os nomes (somados)
+    com valor, qtd de titulos e ha quantos dias o mais antigo esta atrasado.
+    Fica de fora a venda de loja (ja e mostrada a parte, fora do total)."""
+    saida = {}
+    for nome in nomes_empresas:
+        saida[nome] = {}
+        for tipo, chave in (("pagar", "p"), ("receber", "r")):
+            grupos = {}
+            for i in atrasados.get(nome, {}).get(tipo, []):
+                if i.get("loja"):
+                    continue
+                g = grupos.setdefault(i["fornecedor"], [0.0, 0, None])
+                g[0] += i["valor"] or 0
+                g[1] += 1
+                d = _parse_data(i.get("previsao"))
+                if d and (g[2] is None or d < g[2]):
+                    g[2] = d
+            saida[nome][chave] = [
+                [n, round(g[0], 2), g[1], (hoje - g[2]).days if g[2] else 0] for n, g in sorted(grupos.items())
+            ]
+    return json.dumps(saida, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
 
 def _linhas_atrasados(atrasados, nomes_empresas, hoje):
@@ -408,16 +452,16 @@ def _linhas_atrasados(atrasados, nomes_empresas, hoje):
         n_loja += len(its_loja)
         tot_loja += sum(i["valor"] or 0 for i in its_loja)
         loja = (len(its_loja), sum(i["valor"] or 0 for i in its_loja))
-        celulas = f'{_celula_atraso(its_p, hoje)}{_celula_atraso(its_r, hoje, loja)}'
+        celulas = f'{_celula_atraso(its_p, hoje, None, "ap")}{_celula_atraso(its_r, hoje, loja, "ar")}'
         if not (its_p or its_r):
-            linhas.append(f'<tr><td>{_esc(nome)}</td>{celulas}</tr>')
+            linhas.append(f'<tr data-emp="{_esc(nome)}"><td>{_esc(nome)}</td>{celulas}</tr>')
             continue
         alvo = "atr-" + "".join(c if c.isalnum() else "-" for c in nome)
         botao = (
             f'<label class="dia-btn"><input type="checkbox" class="chk" aria-label="Ver fornecedores de {_esc(nome)}">'
             f'<span class="chev">▸</span>{_esc(nome)}</label>'
         )
-        linhas.append(f'<tr class="toggle-linha" data-alvo="{alvo}"><td>{botao}</td>{celulas}</tr>')
+        linhas.append(f'<tr class="toggle-linha" data-alvo="{alvo}" data-emp="{_esc(nome)}"><td>{botao}</td>{celulas}</tr>')
         linhas.append(
             f'<tr class="detalhe" id="{alvo}"><td colspan="3"><div class="painel-grid">'
             f'{_painel_fornecedores("A pagar em atraso", its_p, mostrar_desde=True)}'
@@ -426,9 +470,9 @@ def _linhas_atrasados(atrasados, nomes_empresas, hoje):
         )
     linhas.append(
         f'<tr class="total"><td>Total do grupo</td>'
-        f'<td><div class="v">{_fmt(tot_p)}</div><div class="s">{n_p} título(s)</div></td>'
-        f'<td><div class="v">{_fmt(tot_r)}</div><div class="s">{n_r} título(s)</div>'
-        + (f'<div class="s">+ {n_loja} venda(s) de loja sem baixa, {_fmt(tot_loja)} — fora do total</div>' if n_loja else "")
+        f'<td class="ap"><div class="v">{_fmt(tot_p)}</div><div class="s">{n_p} título(s)</div></td>'
+        f'<td class="ar"><div class="v">{_fmt(tot_r)}</div><div class="s">{n_r} título(s)</div>'
+        + (f'<div class="s loja-nota">+ {n_loja} venda(s) de loja sem baixa, {_fmt(tot_loja)} — fora do total</div>' if n_loja else "")
         + "</td></tr>"
     )
     return "\n".join(linhas)
@@ -461,8 +505,19 @@ CSS_EXTRA = """
   table.atraso td .v{font-family:"IBM Plex Mono", monospace; font-variant-numeric:tabular-nums; font-weight:600; color:var(--critical);}
   table.atraso td .s{font-family:"IBM Plex Sans", sans-serif; font-size:10.5px; color:var(--ink-faint); margin-top:2px;}
   table.atraso tr.total td{border-top:2px solid var(--line-strong); font-weight:700; background:var(--surface-2);}
+  .filtro{display:flex; flex-wrap:wrap; align-items:center; gap:10px 12px; margin:0 0 14px;}
+  .filtro[hidden]{display:none;}
+  .filtro input{flex:1 1 260px; max-width:440px; padding:9px 16px; border:1px solid var(--line-strong); border-radius:999px; background:var(--surface); color:var(--ink); font-family:"IBM Plex Sans", sans-serif; font-size:13.5px;}
+  .filtro input:focus{outline:2px solid var(--accent); outline-offset:2px;}
+  .filtro button{padding:8px 16px; border:1px solid var(--line-strong); border-radius:999px; background:var(--surface); color:var(--ink-muted); font-family:"IBM Plex Sans", sans-serif; font-size:12.5px; cursor:pointer;}
+  .filtro-info{flex-basis:100%; font-family:"IBM Plex Sans", sans-serif; font-size:12.5px; color:var(--ink-muted); line-height:1.5;}
+  table.filtrando .loja-nota{display:none;}
+  table.filtrando tr.detalhe{display:none !important;}
+  table.filtrando .chev{display:none;}
+  table.filtrando tr.toggle-linha{cursor:default;}
+  table.filtrando td.cs{color:var(--ink-faint); font-weight:400;}
   @media (max-width:760px){ .painel-grid{grid-template-columns:1fr;} }
-  @media print{ .chev{display:none;} .dica{display:none;} }
+  @media print{ .chev{display:none;} .dica{display:none;} .filtro{display:none;} }
 """
 
 JS_TOGGLE = """
@@ -474,6 +529,175 @@ JS_TOGGLE = """
       if (c) c.checked = !c.checked;
     });
   });
+})();
+"""
+
+# Filtro por cliente/fornecedor da tabela "Situacao consolidada": recalcula A pagar
+# e A receber de cada dia so com os nomes que casam com o texto digitado. Tudo no
+# navegador (sem chamar o Omie); le o JSON de _dados_filtro. r"""...""" por causa
+# das barras invertidas do JS.
+JS_FILTRO = r"""
+(function () {
+  var tag = document.getElementById("dados-filtro");
+  var tab = document.getElementById("tab-consolidado");
+  var barra = document.getElementById("filtro-barra");
+  if (!tag || !tab || !barra) return;
+  var dados;
+  try { dados = JSON.parse(tag.textContent); } catch (e) { return; }
+  var campo = document.getElementById("filtro-nome");
+  var info = document.getElementById("filtro-info");
+  var limpar = document.getElementById("filtro-limpar");
+  var fmt = new Intl.NumberFormat("pt-BR", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  function norm(s) { return s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase(); }
+  Object.keys(dados).forEach(function (d) {
+    ["p", "r"].forEach(function (k) {
+      dados[d][k].forEach(function (it) { it.push(norm(it[0])); });
+    });
+  });
+  var linhas = Array.prototype.slice.call(tab.querySelectorAll("tbody tr[data-dia]"));
+  linhas.forEach(function (tr) {
+    ["cp", "cr", "cs"].forEach(function (c) {
+      var td = tr.querySelector("." + c);
+      td.setAttribute("data-orig", td.textContent);
+    });
+    if (tr.querySelector(".cs").classList.contains("neg")) tr.setAttribute("data-neg", "1");
+  });
+  function casa(nomeNorm, tokens) {
+    for (var i = 0; i < tokens.length; i++) { if (nomeNorm.indexOf(tokens[i]) < 0) return false; }
+    return true;
+  }
+  function restaurar() {
+    tab.classList.remove("filtrando");
+    linhas.forEach(function (tr) {
+      tr.hidden = false;
+      ["cp", "cr", "cs"].forEach(function (c) {
+        var td = tr.querySelector("." + c);
+        td.textContent = td.getAttribute("data-orig");
+      });
+      if (tr.getAttribute("data-neg")) tr.querySelector(".cs").classList.add("neg");
+    });
+    info.textContent = "";
+  }
+  function aplicar() {
+    var q = norm(campo.value).trim();
+    if (!q) { restaurar(); return; }
+    var tokens = q.split(/\s+/);
+    tab.classList.add("filtrando");
+    var totP = 0, totR = 0, nomes = {}, dias = 0;
+    linhas.forEach(function (tr) {
+      var d = dados[tr.getAttribute("data-dia")] || {p: [], r: []};
+      var p = 0, r = 0;
+      d.p.forEach(function (it) { if (casa(it[2], tokens)) { p += it[1]; nomes[it[0]] = 1; } });
+      d.r.forEach(function (it) { if (casa(it[2], tokens)) { r += it[1]; nomes[it[0]] = 1; } });
+      tr.querySelector(".cp").textContent = fmt.format(p);
+      tr.querySelector(".cr").textContent = fmt.format(r);
+      var cs = tr.querySelector(".cs");
+      cs.textContent = "—";
+      cs.classList.remove("neg");
+      var vazio = p === 0 && r === 0;
+      tr.hidden = vazio;
+      if (!vazio) dias++;
+      totP += p; totR += r;
+    });
+    var lista = Object.keys(nomes);
+    if (!lista.length) {
+      info.textContent = "Nada encontrado para “" + campo.value.trim() + "” nos próximos dias.";
+      return;
+    }
+    info.textContent = lista.length + " nome(s): " + lista.slice(0, 5).join(", ") +
+      (lista.length > 5 ? " e mais " + (lista.length - 5) : "") +
+      " · no período: a pagar R$ " + fmt.format(totP) + " · a receber R$ " + fmt.format(totR) +
+      " · " + dias + " dia(s) com movimento (os demais ficam ocultos; o saldo projetado não se aplica a um nome só).";
+  }
+  var espera = null;
+  campo.addEventListener("input", function () { clearTimeout(espera); espera = setTimeout(aplicar, 120); });
+  campo.addEventListener("keydown", function (e) { if (e.key === "Escape") { campo.value = ""; aplicar(); } });
+  limpar.addEventListener("click", function () { campo.value = ""; aplicar(); campo.focus(); });
+  barra.hidden = false;
+})();
+"""
+
+# Filtro por cliente/fornecedor da tabela "Em atraso": recalcula, por empresa, o A pagar
+# e o A receber em atraso so com os nomes que casam, e o total do grupo. Le o JSON de
+# _dados_filtro_atraso (venda de loja fica de fora, como no total).
+JS_FILTRO_ATRASO = r"""
+(function () {
+  var tag = document.getElementById("dados-filtro-atraso");
+  var tab = document.getElementById("tab-atraso");
+  var barra = document.getElementById("filtro-atraso-barra");
+  if (!tag || !tab || !barra) return;
+  var dados;
+  try { dados = JSON.parse(tag.textContent); } catch (e) { return; }
+  var campo = document.getElementById("filtro-atraso-nome");
+  var info = document.getElementById("filtro-atraso-info");
+  var limpar = document.getElementById("filtro-atraso-limpar");
+  var fmt = new Intl.NumberFormat("pt-BR", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  function norm(s) { return s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase(); }
+  Object.keys(dados).forEach(function (emp) {
+    ["p", "r"].forEach(function (k) {
+      (dados[emp][k] || []).forEach(function (it) { it.push(norm(it[0])); });
+    });
+  });
+  var linhas = Array.prototype.slice.call(tab.querySelectorAll("tbody tr[data-emp]"));
+  var total = tab.querySelector("tbody tr.total");
+  var celulas = Array.prototype.slice.call(tab.querySelectorAll("tbody td.ap, tbody td.ar"));
+  celulas.forEach(function (td) { td._html = td.innerHTML; td._classe = td.className; });
+  function casa(nomeNorm, tokens) {
+    for (var i = 0; i < tokens.length; i++) { if (nomeNorm.indexOf(tokens[i]) < 0) return false; }
+    return true;
+  }
+  function escrever(td, valor, qtd, dias) {
+    td.textContent = "";
+    if (!qtd) { td.className = "dash " + td._classe.replace("dash", "").trim(); td.textContent = "—"; return; }
+    td.className = td._classe.replace("dash", "").trim();
+    var v = document.createElement("div"); v.className = "v"; v.textContent = fmt.format(valor);
+    var s = document.createElement("div"); s.className = "s";
+    s.textContent = qtd + " título(s)" + (dias === null ? "" : " · mais antigo há " + dias + " dias");
+    td.appendChild(v); td.appendChild(s);
+  }
+  function restaurar() {
+    tab.classList.remove("filtrando");
+    linhas.forEach(function (tr) { tr.hidden = false; });
+    celulas.forEach(function (td) { td.innerHTML = td._html; td.className = td._classe; });
+    info.textContent = "";
+  }
+  function aplicar() {
+    var q = norm(campo.value).trim();
+    if (!q) { restaurar(); return; }
+    var tokens = q.split(/\s+/);
+    tab.classList.add("filtrando");
+    var nomes = {}, totP = 0, totR = 0, nP = 0, nR = 0;
+    linhas.forEach(function (tr) {
+      var emp = tr.getAttribute("data-emp"), d = dados[emp] || {p: [], r: []};
+      var res = {p: [0, 0, 0], r: [0, 0, 0]};
+      ["p", "r"].forEach(function (k) {
+        (d[k] || []).forEach(function (it) {
+          if (!casa(it[4], tokens)) return;
+          nomes[it[0]] = 1;
+          res[k][0] += it[1]; res[k][1] += it[2]; res[k][2] = Math.max(res[k][2], it[3]);
+        });
+      });
+      escrever(tr.querySelector("td.ap"), res.p[0], res.p[1], res.p[2]);
+      escrever(tr.querySelector("td.ar"), res.r[0], res.r[1], res.r[2]);
+      tr.hidden = !(res.p[1] || res.r[1]);
+      totP += res.p[0]; totR += res.r[0]; nP += res.p[1]; nR += res.r[1];
+    });
+    if (total) {
+      escrever(total.querySelector("td.ap"), totP, nP, null);
+      escrever(total.querySelector("td.ar"), totR, nR, null);
+    }
+    var lista = Object.keys(nomes);
+    info.textContent = lista.length
+      ? lista.length + " nome(s): " + lista.slice(0, 5).join(", ") + (lista.length > 5 ? " e mais " + (lista.length - 5) : "") +
+        " · em atraso: a pagar R$ " + fmt.format(totP) + " · a receber R$ " + fmt.format(totR) +
+        " (venda de loja sem baixa fica fora do filtro)."
+      : "Nada em atraso para “" + campo.value.trim() + "”.";
+  }
+  var espera = null;
+  campo.addEventListener("input", function () { clearTimeout(espera); espera = setTimeout(aplicar, 120); });
+  campo.addEventListener("keydown", function (e) { if (e.key === "Escape") { campo.value = ""; aplicar(); } });
+  limpar.addEventListener("click", function () { campo.value = ""; aplicar(); campo.focus(); });
+  barra.hidden = false;
 })();
 """
 
@@ -673,15 +897,21 @@ TEMPLATE = """<!doctype html>
   </div>
 
   <div class="section-title">Em atraso — a pagar e a receber, por empresa</div>
-  <p class="dica">Títulos em aberto com previsão anterior a hoje (não entram na projeção abaixo). Pagamento parcial entra só pelo saldo que falta; vendas de loja (cartão/PIX) sem baixa aparecem à parte. Clique na empresa para ver os fornecedores e clientes.</p>
+  <p class="dica">Títulos em aberto com previsão anterior a hoje (não entram na projeção abaixo). Pagamento parcial entra só pelo saldo que falta; vendas de loja (cartão/PIX) sem baixa aparecem à parte. Clique na empresa para ver os fornecedores e clientes, ou digite um nome no campo abaixo para ver só o que está em atraso dele.</p>
+  <div class="filtro" id="filtro-atraso-barra" hidden>
+    <input id="filtro-atraso-nome" type="search" placeholder="Filtrar por cliente ou fornecedor…" autocomplete="off" aria-label="Filtrar atrasos por cliente ou fornecedor">
+    <button type="button" id="filtro-atraso-limpar">Limpar</button>
+    <div id="filtro-atraso-info" class="filtro-info" aria-live="polite"></div>
+  </div>
   <div class="tablewrap">
-  <table class="atraso">
+  <table class="atraso" id="tab-atraso">
     <thead><tr><th>Empresa</th><th>A pagar em atraso</th><th>A receber em atraso</th></tr></thead>
     <tbody>
 {linhas_atrasados}
     </tbody>
   </table>
   </div>
+  <script type="application/json" id="dados-filtro-atraso">{dados_filtro_atraso}</script>
 
 {blocos_empresa}
 
@@ -699,28 +929,21 @@ TEMPLATE = """<!doctype html>
   </div>
 
   <div class="section-title">Situação consolidada do grupo (acumulada)</div>
-  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber.</p>
+  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber. Para ver só um cliente ou fornecedor, digite o nome no campo abaixo.</p>
+  <div class="filtro" id="filtro-barra" hidden>
+    <input id="filtro-nome" type="search" placeholder="Filtrar por cliente ou fornecedor…" autocomplete="off" aria-label="Filtrar por cliente ou fornecedor">
+    <button type="button" id="filtro-limpar">Limpar</button>
+    <div id="filtro-info" class="filtro-info" aria-live="polite"></div>
+  </div>
   <div class="tablewrap">
-  <table class="horizon">
+  <table class="horizon" id="tab-consolidado">
     <thead><tr><th>Dia</th><th>A pagar</th><th>A receber</th><th>Saldo projetado</th></tr></thead>
     <tbody>
 {linhas_consolidado}
     </tbody>
   </table>
   </div>
-
-  <div class="section-title">Projeção por empresa (acumulada)</div>
-  <div class="tablewrap">
-  <table class="horizon">
-    <thead>
-      <tr><th rowspan="2">Dia</th>{horizon_cabecalho}</tr>
-      <tr>{horizon_subcabecalho}</tr>
-    </thead>
-    <tbody>
-{linhas_horizonte}
-    </tbody>
-  </table>
-  </div>
+  <script type="application/json" id="dados-filtro">{dados_filtro}</script>
 
   <div class="section-title">Borderô de aprovação — contas a pagar de hoje</div>
   <div class="tablewrap">
@@ -1022,11 +1245,10 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
     linhas_divergencias = _linhas_divergencias(divergencias_ontem, bool(previsto_ontem_por_empresa))
 
     nomes_empresas = [ent["nome"] for ent in entidades]
-    horizon_cabecalho = "".join(f'<th colspan="3">{_esc(n)}</th>' for n in nomes_empresas)
-    horizon_subcabecalho = "<th>Pagar</th><th>Receber</th><th>Saldo</th>" * len(nomes_empresas)
-    linhas_horizonte = _linhas_horizonte(periodo, nomes_empresas)
     linhas_consolidado = _linhas_consolidado_grupo(periodo, nomes_empresas, detalhe_dia_grupo)
+    dados_filtro = _dados_filtro(detalhe_dia_grupo)
     linhas_atrasados = _linhas_atrasados(atrasados, nomes_empresas, hoje)
+    dados_filtro_atraso = _dados_filtro_atraso(atrasados, nomes_empresas, hoje)
 
     saldo_total = sum(t["saldo_atual_omie"] for t in totais_por_empresa.values())
     pagar_total = sum(t["a_pagar_previsto"] for t in totais_por_empresa.values())
@@ -1053,13 +1275,12 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
         blocos_empresa="\n".join(blocos),
         listas_pagar="\n".join(listas_pagar),
         listas_receber="\n".join(listas_receber),
-        horizon_cabecalho=horizon_cabecalho,
-        horizon_subcabecalho=horizon_subcabecalho,
-        linhas_horizonte=linhas_horizonte,
         linhas_consolidado=linhas_consolidado,
+        dados_filtro=dados_filtro,
         linhas_atrasados=linhas_atrasados,
+        dados_filtro_atraso=dados_filtro_atraso,
         css_extra=CSS_EXTRA,
-        js_toggle=JS_TOGGLE,
+        js_toggle=JS_TOGGLE + JS_FILTRO + JS_FILTRO_ATRASO,
         linhas_bordero=_linhas_bordero(bordero_pagar),
         linhas_divergencias=linhas_divergencias,
     )
@@ -1140,7 +1361,7 @@ def _linhas_divergencias(itens, existiam_dados_ontem):
         classe = " neg" if i["status"] in ("NAO_REALIZADO", "VALOR_DIFERENTE") else " warn"
         linhas.append(
             f'<tr><td>{_esc(i["empresa"])}</td><td>{_esc(i["tipo"].capitalize())}</td>'
-            f'<td>{_esc(i["fornecedor"])}</td><td>{_esc(i["numero_documento"] or "-")}</td>'
+            f'<td>{_esc(financeiro._desfazer_entidades_html(i["fornecedor"]))}</td><td>{_esc(i["numero_documento"] or "-")}</td>'
             f'<td>{_fmt(i["valor"]) if i["valor"] not in (None, "") else "—"}</td>'
             f'<td>{_fmt(i["valor_realizado"]) if i["valor_realizado"] not in (None, "") else "—"}</td>'
             f'<td class="status{classe}">{rotulo_status.get(i["status"], i["status"])}</td></tr>'

@@ -21,6 +21,7 @@ USO:
 
 import argparse
 import csv
+import html
 import os
 import sys
 import time
@@ -276,11 +277,22 @@ def _usar_saldo_dos_parciais(client, tipo, titulos):
                 break
 
 
+def _desfazer_entidades_html(nome):
+    """Desfaz "&amp;" (e "&amp;amp;" - ha nomes codificados duas vezes no
+    cadastro do Omie) ate o texto estabilizar."""
+    for _ in range(4):
+        novo = html.unescape(nome)
+        if novo == nome:
+            break
+        nome = novo
+    return nome
+
+
 def resolver_nome_fornecedor(client, codigo_cliente_fornecedor, cache):
     """Nome do fornecedor/cliente (ConsultarCliente) - com cache por conta,
     ja que varios titulos costumam repetir o mesmo fornecedor."""
     if codigo_cliente_fornecedor in cache:
-        return cache[codigo_cliente_fornecedor]
+        return _desfazer_entidades_html(cache[codigo_cliente_fornecedor])
     try:
         corpo = client.chamar(
             config.ENDPOINTS["clientes"],
@@ -290,6 +302,9 @@ def resolver_nome_fornecedor(client, codigo_cliente_fornecedor, cache):
         nome = corpo.get("nome_fantasia") or corpo.get("razao_social") or str(codigo_cliente_fornecedor)
     except OmieError:
         nome = str(codigo_cliente_fornecedor)
+    # o cadastro do Omie traz o "&" como "&amp;" (ex.: A&amp;P ASSESSORIA); o relatorio
+    # escapa de novo e aparecia "A&amp;P" na tela - achado real, 2026-12-02
+    nome = _desfazer_entidades_html(nome)
     cache[codigo_cliente_fornecedor] = nome
     return nome
 
