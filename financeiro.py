@@ -158,6 +158,12 @@ def _e_conta_operacional(descricao):
         return False
     if "cdb" in d_lower:
         return False
+    if "antecipad" in d_lower:
+        # Achado real (2026-12-01): "Verdemar - Recebimento Antecipado" (Inter,
+        # Steria Soares, R$279 mil) entrava como saldo operacional por nao ter
+        # o prefixo "Z." - e adiantamento de cliente (a entregar), nao caixa
+        # livre. Na Matriz a equivalente ja e "Z. Verdemar - Recebimento Antecipado".
+        return False
     return True
 
 
