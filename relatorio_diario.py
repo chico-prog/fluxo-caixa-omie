@@ -269,6 +269,16 @@ def _salvar_cache_nomes(caches_por_empresa):
         json.dump(total, f, ensure_ascii=False)
 
 
+def _numero_nf(t):
+    """Numero da nota do titulo, sem zeros a esquerda e sem o sufixo de
+    parcela (ex.: "00039214" -> "39214", "000082363/001" -> "82363").
+    Vazio se o titulo nao tem nota (ex.: adiantamento)."""
+    bruto = str(t.get("numero_documento_fiscal") or t.get("numero_documento") or "").split("/")[0].strip()
+    if not any(c.isdigit() for c in bruto):
+        return ""
+    return bruto.lstrip("0") or "0"
+
+
 def _agrupar_fornecedor(itens):
     """Soma os titulos por fornecedor/cliente (varias empresas e categorias
     podem aparecer no mesmo nome) - maior valor primeiro."""
@@ -277,12 +287,15 @@ def _agrupar_fornecedor(itens):
         nome = it["fornecedor"]
         g = grupos.setdefault(nome, {
             "fornecedor": nome, "valor": 0.0, "qtd": 0,
-            "empresas": set(), "categorias": set(), "desde": None,
+            "empresas": set(), "categorias": set(), "desde": None, "nfs": [],
         })
         g["valor"] += it["valor"] or 0
         g["qtd"] += 1
         g["empresas"].add(it["empresa"])
         g["categorias"].add(it["categoria"])
+        nf = it.get("nf")
+        if nf and nf not in g["nfs"]:
+            g["nfs"].append(nf)
         dt = _parse_data(it.get("previsao"))
         if dt and (g["desde"] is None or dt < g["desde"]):
             g["desde"] = dt
@@ -307,9 +320,15 @@ def _painel_fornecedores(titulo, itens, mostrar_desde=False):
             partes.append(f'{g["qtd"]} títulos')
         if mostrar_desde and g["desde"]:
             partes.append("desde " + g["desde"].strftime("%d/%m/%Y"))
+        nfs = sorted(g["nfs"], key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x))
+        txt_nf = ""
+        if nfs:
+            txt_nf = "NF " + " · ".join(nfs[:8]) + (f" · +{len(nfs) - 8}" if len(nfs) > 8 else "")
         linhas.append(
             f'<div class="list-row"><span class="quem">{_esc(g["fornecedor"])}'
-            f'<span class="cat">{_esc(" · ".join(partes))}</span></span>'
+            f'<span class="cat">{_esc(" · ".join(partes))}</span>'
+            + (f'<span class="nfs">{_esc(txt_nf)}</span>' if txt_nf else "")
+            + '</span>'
             f'<span class="val">{_fmt(g["valor"])}</span></div>'
         )
     return (
@@ -499,6 +518,7 @@ CSS_EXTRA = """
   .painel-corpo{max-height:340px; overflow-y:auto;}
   .painel .list-row{padding:6px 14px; border-top:1px solid var(--line);}
   .painel .list-row:first-child{border-top:none;}
+  .painel .list-row .nfs{display:block; margin-top:2px; font-family:"IBM Plex Mono", monospace; font-size:10.5px; color:var(--ink-muted); line-height:1.4; word-break:break-word;}
   table.atraso{margin-bottom:34px;}
   table.atraso th, table.atraso td{text-align:right;}
   table.atraso th:first-child, table.atraso td:first-child{text-align:left; font-family:"IBM Plex Sans", sans-serif; font-size:13.5px; color:var(--ink);}
@@ -512,9 +532,7 @@ CSS_EXTRA = """
   .filtro button{padding:8px 16px; border:1px solid var(--line-strong); border-radius:999px; background:var(--surface); color:var(--ink-muted); font-family:"IBM Plex Sans", sans-serif; font-size:12.5px; cursor:pointer;}
   .filtro-info{flex-basis:100%; font-family:"IBM Plex Sans", sans-serif; font-size:12.5px; color:var(--ink-muted); line-height:1.5;}
   table.filtrando .loja-nota{display:none;}
-  table.filtrando tr.detalhe{display:none !important;}
-  table.filtrando .chev{display:none;}
-  table.filtrando tr.toggle-linha{cursor:default;}
+  tr.detalhe.oculto{display:none !important;}
   table.filtrando td.cs{color:var(--ink-faint); font-weight:400;}
   @media (max-width:760px){ .painel-grid{grid-template-columns:1fr;} }
   @media print{ .chev{display:none;} .dica{display:none;} .filtro{display:none;} }
@@ -529,6 +547,92 @@ JS_TOGGLE = """
       if (c) c.checked = !c.checked;
     });
   });
+})();
+"""
+
+# Com o filtro ativo, a lista de clientes/fornecedores que abre ao clicar numa linha
+# (dia ou empresa) continua funcionando e mostra so os nomes que casam com o filtro,
+# com o titulo e o total do painel recalculados. Usado pelos dois filtros abaixo.
+JS_PAINEIS = r"""
+(function () {
+  var fmt = new Intl.NumberFormat("pt-BR", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  function norm(s) { return s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase(); }
+  function num(s) { return parseFloat(s.replace(/\./g, "").replace(",", ".")) || 0; }
+  // Cada palavra do filtro precisa aparecer no nome; "%" vale por "qualquer texto"
+  // (ex.: bonis%mang acha BONISSIMA MANGABEIRAS). Compartilhado pelos dois filtros.
+  var regexes = {};
+  function casa(n, tokens) {
+    for (var i = 0; i < tokens.length; i++) {
+      var t = tokens[i];
+      if (t.indexOf("%") < 0) {
+        if (n.indexOf(t) < 0) return false;
+      } else {
+        var re = regexes[t];
+        if (!re) {
+          re = regexes[t] = new RegExp(t.split("%").map(function (x) {
+            return x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          }).join(".*"));
+        }
+        if (!re.test(n)) return false;
+      }
+    }
+    return true;
+  }
+  window.casaFiltro = casa;
+  function paineis(tab, fn) {
+    Array.prototype.forEach.call(tab.querySelectorAll("tr.detalhe .painel"), function (p) {
+      var cab = p.querySelector(".painel-head"), corpo = p.querySelector(".painel-corpo");
+      var spans = cab ? cab.querySelectorAll("span") : [];
+      if (!corpo || spans.length < 2) return;   // painel "Nada previsto": nao tem lista
+      if (p._tit === undefined) { p._tit = spans[0].textContent; p._val = spans[1].textContent; }
+      fn(p, spans, corpo);
+    });
+  }
+  window.filtroPaineis = {
+    aplicar: function (tab, tokens) {
+      paineis(tab, function (p, spans, corpo) {
+        var soma = 0, titulos = 0, visiveis = 0;
+        Array.prototype.forEach.call(corpo.querySelectorAll(".list-row"), function (r) {
+          var q = r.querySelector(".quem");
+          var ok = casa(norm(q && q.firstChild ? q.firstChild.textContent : ""), tokens);
+          r.style.display = ok ? "" : "none";
+          if (!ok) return;
+          visiveis++;
+          soma += num(r.querySelector(".val").textContent);
+          var cat = r.querySelector(".cat"), m = /(\d+) títulos/.exec(cat ? cat.textContent : "");
+          titulos += m ? parseInt(m[1], 10) : 1;
+        });
+        spans[0].textContent = p._tit.split(" · ")[0] + " · " + titulos + " título(s)";
+        spans[1].textContent = visiveis ? fmt.format(soma) : "—";
+        var vazio = p.querySelector(".filtro-vazio");
+        if (!visiveis && !vazio) {
+          vazio = document.createElement("div");
+          vazio.className = "list-empty filtro-vazio";
+          vazio.textContent = "Nenhum título deste nome.";
+          p.appendChild(vazio);
+        }
+        if (vazio) vazio.style.display = visiveis ? "none" : "";
+      });
+      this.sincronizar(tab);
+    },
+    restaurar: function (tab) {
+      paineis(tab, function (p, spans, corpo) {
+        spans[0].textContent = p._tit;
+        spans[1].textContent = p._val;
+        Array.prototype.forEach.call(corpo.querySelectorAll(".list-row"), function (r) { r.style.display = ""; });
+        var vazio = p.querySelector(".filtro-vazio");
+        if (vazio) vazio.style.display = "none";
+      });
+      this.sincronizar(tab);
+    },
+    // a linha de detalhe de um dia/empresa escondido pelo filtro tambem some
+    sincronizar: function (tab) {
+      Array.prototype.forEach.call(tab.querySelectorAll("tr.toggle-linha"), function (tr) {
+        var d = tr.nextElementSibling;
+        if (d && d.classList.contains("detalhe")) d.classList.toggle("oculto", tr.hidden);
+      });
+    }
+  };
 })();
 """
 
@@ -562,10 +666,7 @@ JS_FILTRO = r"""
     });
     if (tr.querySelector(".cs").classList.contains("neg")) tr.setAttribute("data-neg", "1");
   });
-  function casa(nomeNorm, tokens) {
-    for (var i = 0; i < tokens.length; i++) { if (nomeNorm.indexOf(tokens[i]) < 0) return false; }
-    return true;
-  }
+  function casa(nomeNorm, tokens) { return window.casaFiltro(nomeNorm, tokens); }
   function restaurar() {
     tab.classList.remove("filtrando");
     linhas.forEach(function (tr) {
@@ -576,6 +677,7 @@ JS_FILTRO = r"""
       });
       if (tr.getAttribute("data-neg")) tr.querySelector(".cs").classList.add("neg");
     });
+    filtroPaineis.restaurar(tab);
     info.textContent = "";
   }
   function aplicar() {
@@ -599,6 +701,7 @@ JS_FILTRO = r"""
       if (!vazio) dias++;
       totP += p; totR += r;
     });
+    filtroPaineis.aplicar(tab, tokens);
     var lista = Object.keys(nomes);
     if (!lista.length) {
       info.textContent = "Nada encontrado para “" + campo.value.trim() + "” nos próximos dias.";
@@ -642,10 +745,7 @@ JS_FILTRO_ATRASO = r"""
   var total = tab.querySelector("tbody tr.total");
   var celulas = Array.prototype.slice.call(tab.querySelectorAll("tbody td.ap, tbody td.ar"));
   celulas.forEach(function (td) { td._html = td.innerHTML; td._classe = td.className; });
-  function casa(nomeNorm, tokens) {
-    for (var i = 0; i < tokens.length; i++) { if (nomeNorm.indexOf(tokens[i]) < 0) return false; }
-    return true;
-  }
+  function casa(nomeNorm, tokens) { return window.casaFiltro(nomeNorm, tokens); }
   function escrever(td, valor, qtd, dias) {
     td.textContent = "";
     if (!qtd) { td.className = "dash " + td._classe.replace("dash", "").trim(); td.textContent = "—"; return; }
@@ -659,6 +759,7 @@ JS_FILTRO_ATRASO = r"""
     tab.classList.remove("filtrando");
     linhas.forEach(function (tr) { tr.hidden = false; });
     celulas.forEach(function (td) { td.innerHTML = td._html; td.className = td._classe; });
+    filtroPaineis.restaurar(tab);
     info.textContent = "";
   }
   function aplicar() {
@@ -686,6 +787,7 @@ JS_FILTRO_ATRASO = r"""
       escrever(total.querySelector("td.ap"), totP, nP, null);
       escrever(total.querySelector("td.ar"), totR, nR, null);
     }
+    filtroPaineis.aplicar(tab, tokens);
     var lista = Object.keys(nomes);
     info.textContent = lista.length
       ? lista.length + " nome(s): " + lista.slice(0, 5).join(", ") + (lista.length > 5 ? " e mais " + (lista.length - 5) : "") +
@@ -897,9 +999,9 @@ TEMPLATE = """<!doctype html>
   </div>
 
   <div class="section-title">Em atraso — a pagar e a receber, por empresa</div>
-  <p class="dica">Títulos em aberto com previsão anterior a hoje (não entram na projeção abaixo). Pagamento parcial entra só pelo saldo que falta; vendas de loja (cartão/PIX) sem baixa aparecem à parte. Clique na empresa para ver os fornecedores e clientes, ou digite um nome no campo abaixo para ver só o que está em atraso dele.</p>
+  <p class="dica">Títulos em aberto com previsão anterior a hoje (não entram na projeção abaixo). Pagamento parcial entra só pelo saldo que falta; vendas de loja (cartão/PIX) sem baixa aparecem à parte. Clique na empresa para ver os fornecedores e clientes, ou digite um nome no campo abaixo para ver só o que está em atraso dele (o <b>%</b> vale por qualquer texto: <i>bonis%mang</i>).</p>
   <div class="filtro" id="filtro-atraso-barra" hidden>
-    <input id="filtro-atraso-nome" type="search" placeholder="Filtrar por cliente ou fornecedor…" autocomplete="off" aria-label="Filtrar atrasos por cliente ou fornecedor">
+    <input id="filtro-atraso-nome" type="search" placeholder="Filtrar por cliente ou fornecedor… (% = qualquer texto)" autocomplete="off" aria-label="Filtrar atrasos por cliente ou fornecedor">
     <button type="button" id="filtro-atraso-limpar">Limpar</button>
     <div id="filtro-atraso-info" class="filtro-info" aria-live="polite"></div>
   </div>
@@ -929,9 +1031,9 @@ TEMPLATE = """<!doctype html>
   </div>
 
   <div class="section-title">Situação consolidada do grupo (acumulada)</div>
-  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber. Para ver só um cliente ou fornecedor, digite o nome no campo abaixo.</p>
+  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber. Para ver só um cliente ou fornecedor, digite o nome no campo abaixo (o <b>%</b> vale por qualquer texto: <i>bh%contagem</i>).</p>
   <div class="filtro" id="filtro-barra" hidden>
-    <input id="filtro-nome" type="search" placeholder="Filtrar por cliente ou fornecedor…" autocomplete="off" aria-label="Filtrar por cliente ou fornecedor">
+    <input id="filtro-nome" type="search" placeholder="Filtrar por cliente ou fornecedor… (% = qualquer texto)" autocomplete="off" aria-label="Filtrar por cliente ou fornecedor">
     <button type="button" id="filtro-limpar">Limpar</button>
     <div id="filtro-info" class="filtro-info" aria-live="polite"></div>
   </div>
@@ -1145,6 +1247,7 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
                     "valor": t.get("valor_documento") or 0,
                     "previsao": d,
                     "loja": _eh_venda_loja(t),
+                    "nf": _numero_nf(t),
                 })
 
         divergencias_empresa = []
@@ -1280,7 +1383,7 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
         linhas_atrasados=linhas_atrasados,
         dados_filtro_atraso=dados_filtro_atraso,
         css_extra=CSS_EXTRA,
-        js_toggle=JS_TOGGLE + JS_FILTRO + JS_FILTRO_ATRASO,
+        js_toggle=JS_TOGGLE + JS_PAINEIS + JS_FILTRO + JS_FILTRO_ATRASO,
         linhas_bordero=_linhas_bordero(bordero_pagar),
         linhas_divergencias=linhas_divergencias,
     )
