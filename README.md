@@ -17,8 +17,9 @@ Roda no Render (plano grátis por enquanto). **Não envia mais e-mail.**
 - **Atualizar agora** tem um intervalo mínimo de 10 minutos entre uma
   atualização e outra (o Omie bloqueia consultas repetidas — "consumo
   redundante").
-- Regras do relatório: saldo bancário = **D-1** (fechamento de ontem);
-  previsão (a pagar / a receber) = **D+0** (hoje). Pagamento parcial entra
+- Regras do relatório: saldo bancário = **saldo atual do Omie** (do momento em
+  que o relatório é gerado; até 02/12/2026 era o fechamento de ontem, D-1);
+  previsão (a pagar / a receber) = **D+0** (hoje), só títulos ainda em aberto. Pagamento parcial entra
   pelo **saldo que falta**; vendas de loja (cartão/PIX) sem baixa aparecem à
   parte, fora do total de atraso.
 

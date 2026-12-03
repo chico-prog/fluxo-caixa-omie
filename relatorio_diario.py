@@ -1,8 +1,8 @@
 """
 relatorio_diario.py
 ---------------------
-Gera fluxo_caixa.html: saldo bancario Omie de D-1/ontem, ja fechado (por
-conta corrente), previsao de contas a pagar/receber de D+0/hoje (por
+Gera fluxo_caixa.html: saldo bancario Omie DO MOMENTO (por conta
+corrente), previsao de contas a pagar/receber de D+0/hoje (por
 conta corrente e por fornecedor/cliente), e uma projecao de caixa
 ACUMULADA para os proximos HORIZONTE_DIAS dias comecando hoje - um
 quadro consolidado somando as empresas do grupo e um quadro detalhado
@@ -114,7 +114,7 @@ def _bloco_empresa(nome, dados_conta, totais):
     <div class="empresa-head">
       <h2>{_esc(nome)}</h2>
       <div class="empresa-totais">
-        <div class="t"><span class="tl">Saldo D-1</span><span class="tv">{_fmt(totais["saldo_atual_omie"])}</span></div>
+        <div class="t"><span class="tl">Saldo atual</span><span class="tv">{_fmt(totais["saldo_atual_omie"])}</span></div>
         <div class="t"><span class="tl">Receber</span><span class="tv">{_fmt(totais["a_receber_previsto"])}</span></div>
         <div class="t"><span class="tl">Pagar</span><span class="tv">{_fmt(totais["a_pagar_previsto"])}</span></div>
         <div class="t"><span class="tl">Projetado</span><span class="tv{' neg' if totais['saldo_projetado'] < 0 else ''}">{_fmt(totais["saldo_projetado"])}</span></div>
@@ -122,7 +122,7 @@ def _bloco_empresa(nome, dados_conta, totais):
     </div>
     <div class="tablewrap">
     <table>
-      <thead><tr><th>Conta</th><th>Saldo D-1</th><th>Receber</th><th>Pagar</th><th>Projetado</th></tr></thead>
+      <thead><tr><th>Conta</th><th>Saldo atual</th><th>Receber</th><th>Pagar</th><th>Projetado</th></tr></thead>
       <tbody>
 {_linhas_conta(dados_conta)}
       </tbody>
@@ -982,17 +982,17 @@ TEMPLATE = """<!doctype html>
     <div>
       <div class="eyebrow">Grupo Frutamix · Fluxo de caixa</div>
       <h1>Previsão para hoje</h1>
-      <p class="subline">Saldo bancário Omie já fechado de ontem cruzado com contas a pagar e a receber previstas para hoje, por conta corrente.</p>
+      <p class="subline">Saldo bancário do Omie no momento da geração cruzado com as contas a pagar e a receber ainda em aberto previstas para hoje, por conta corrente.</p>
     </div>
     <div class="asof">
       Gerado em <b>{gerado_em}</b><br>
-      Saldo apurado em <b>{data_saldo}</b> · previsão <b>{data_previsao}</b><br>
+      Saldo apurado em <b>{saldo_em}</b> · previsão <b>{data_previsao}</b><br>
       {n_empresas} empresas · {n_bancos} bancos
     </div>
   </header>
 
   <div class="kpis">
-    <div class="kpi"><div class="label">Saldo D-1 (operacional)</div><div class="value">{saldo_total}</div><div class="hint">fechamento de ontem, contas operacionais</div></div>
+    <div class="kpi"><div class="label">Saldo atual (operacional)</div><div class="value">{saldo_total}</div><div class="hint">saldo do Omie agora, contas operacionais</div></div>
     <div class="kpi"><div class="label">A receber hoje</div><div class="value">{receber_total}</div><div class="hint">previsão de recebimento</div></div>
     <div class="kpi"><div class="label">A pagar hoje</div><div class="value">{pagar_total}</div><div class="hint">previsão de pagamento</div></div>
     <div class="kpi{kpi_proj_classe}"><div class="label">Saldo projetado</div><div class="value">{projetado_total}</div><div class="hint">{n_negativas_texto}</div></div>
@@ -1068,10 +1068,10 @@ TEMPLATE = """<!doctype html>
   </div>
 
   <footer>
-    <p><b>Saldo de D-1 (ontem), já fechado</b> — não é o saldo "ao vivo" de hoje; é o saldo de fechamento do dia anterior, que não muda mais e não fica sujeito a lançamentos de hoje ainda não conciliados no Omie. A previsão de pagar/receber, essa sim, é de hoje (D+0).</p>
+    <p><b>Saldo atual do Omie</b> — é o saldo do momento em que o relatório foi gerado (inclui os lançamentos de hoje já feitos no Omie, conciliados ou não). A previsão de pagar/receber é de hoje (D+0) e considera só os títulos ainda em aberto, então o que já foi pago ou recebido hoje não conta duas vezes.</p>
     <p><b>Saldo Omie, não saldo bancário confirmado</b> — reflete as baixas lançadas no Omie; a conciliação bancária histórica ainda diverge e não deve ser usada como referência.</p>
     <p><b>Contas operacionais</b> excluem aplicações/investimentos (CDB, Rende Fácil e afins), contas de maquininha/marketplace (PDV) e contas inativas.</p>
-    <p><b>Projeção acumulada</b> soma/subtrai dia a dia a partir do saldo de D-1 — cada dia já inclui o efeito dos anteriores, não é o resultado isolado daquele dia. O quadro consolidado soma as {n_empresas} empresas do grupo; o quadro por empresa detalha pagar/receber/saldo de cada uma.</p>
+    <p><b>Projeção acumulada</b> soma/subtrai dia a dia a partir do saldo atual — cada dia já inclui o efeito dos anteriores, não é o resultado isolado daquele dia. O quadro consolidado soma as {n_empresas} empresas do grupo; o quadro por empresa detalha pagar/receber/saldo de cada uma.</p>
   </footer>
 
 </div>
@@ -1088,10 +1088,13 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
     dias) - evita repetir a mesma busca de titulos 3x, importante pra
     rodar todo dia sem ninguem olhando.
 
-    Regra de datas (pedido explicito do Chico, 2026-09-21): saldo = D-1
-    (fechamento de ontem, via financeiro.buscar_saldo_atual/nSaldoAnterior
-    - nao usa saldo "ao vivo" de hoje, que pode estar incompleto), previsao
-    (pagar/receber/projetado) = D+0 (hoje). O horizonte acumulado comeca
+    Regra de datas (pedido do Chico, 2026-12-03, por mudanca no fluxo de
+    aprovacao): saldo = saldo do MOMENTO no Omie (financeiro.buscar_saldo_atual/
+    nSaldoAtual, com os lancamentos de hoje ja feitos). Antes (2026-09-21 a
+    2026-12-02) era D-1, o fechamento de ontem (nSaldoAnterior) - ver o
+    parametro do_momento de buscar_saldo_atual. Previsao (pagar/receber/
+    projetado) = D+0 (hoje), so titulos ainda em aberto, entao o que ja foi
+    pago/recebido hoje nao conta duas vezes. O horizonte acumulado comeca
     em D+0 (hoje) e vai ate D+horizonte_dias-1.
 
     rastrear_divergencias=False pula o log de previsto (logs/previsto_diario.csv)
@@ -1362,6 +1365,7 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
     html_final = TEMPLATE.format(
         gerado_em=datetime.now().strftime("%d/%m/%Y %H:%M"),
         data_saldo=data_saldo_str,
+        saldo_em=datetime.now().strftime("%d/%m/%Y %H:%M"),
         data_previsao=previsao,
         n_empresas=len(entidades),
         n_bancos=len(bancos_alvo),

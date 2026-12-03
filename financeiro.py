@@ -105,23 +105,26 @@ def buscar_contas_correntes_detalhado(client):
     return contas
 
 
-def buscar_saldo_atual(client, n_cod_cc, hoje):
-    """Saldo FECHADO de ontem (D-1) de uma conta corrente (financas/extrato,
-    ListarExtrato, cExibirApenasSaldo=S - nao traz lista de movimentos, so
-    os saldos). dPeriodoInicial/Final sao obrigatorios mesmo so pedindo o
-    saldo (confirmado contra a API real - sem eles da erro de campo
-    obrigatorio); pedimos hoje-hoje mas lemos `nSaldoAnterior` (saldo de
-    fechamento do dia ANTERIOR ao periodo pedido), nao `nSaldoAtual`.
+def buscar_saldo_atual(client, n_cod_cc, hoje, do_momento=True):
+    """Saldo de uma conta corrente (financas/extrato, ListarExtrato,
+    cExibirApenasSaldo=S - nao traz lista de movimentos, so os saldos).
+    dPeriodoInicial/Final sao obrigatorios mesmo so pedindo o saldo (confirmado
+    contra a API real - sem eles da erro de campo obrigatorio); pedimos
+    hoje-hoje.
 
-    Confirmado contra a API real (corrigido 2026-10-08): `nSaldoAnterior`
-    e o saldo de fechamento do dia ANTES do inicio do periodo, e
-    `nSaldoAtual` e o saldo de fechamento em dPeriodoFinal. Pedindo o
-    periodo de hoje e lendo nSaldoAnterior, sai o saldo ja FECHADO de
-    ontem (D-1), nao sujeito a lancamentos de hoje ainda nao conciliados
-    - pedido explicito do Chico: saldo = D-1, previsao = D+0. (Uma versao
-    anterior deste comentario dizia que nSaldoAtual era sempre "agora",
-    o que estava errado - o teste original foi numa conta sem movimento
-    nos dois dias testados.)"""
+    do_momento=True (PADRAO desde 2026-12-03, pedido do Chico: "alteramos o
+    fluxo de aprovacao e agora preciso que o saldo seja o saldo do momento do
+    Omie"): le `nSaldoAtual`, o saldo de fechamento em dPeriodoFinal = hoje, ou
+    seja, o saldo AGORA, ja com os lancamentos de hoje (conferido: a soma das
+    contas operacionais bate com o "Saldo em Contas" do painel do Omie).
+
+    do_momento=False: le `nSaldoAnterior`, o fechamento do dia ANTERIOR (D-1) -
+    a regra antiga (2026-09-21 a 2026-12-02), nao sujeita a lancamentos de hoje
+    ainda nao conciliados.
+
+    Como o relatorio so soma titulos AINDA EM ABERTO na previsao de hoje, o que
+    ja foi pago/recebido hoje (e portanto ja esta no saldo do momento) nao
+    conta duas vezes."""
     corpo = client.chamar(
         config.ENDPOINTS["extrato"],
         "ListarExtrato",
@@ -132,7 +135,7 @@ def buscar_saldo_atual(client, n_cod_cc, hoje):
             "dPeriodoFinal": hoje,
         },
     )
-    return corpo.get("nSaldoAnterior")
+    return corpo.get("nSaldoAtual" if do_momento else "nSaldoAnterior")
 
 
 def _e_conta_operacional(descricao):
