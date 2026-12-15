@@ -1133,7 +1133,7 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
         do tempo da empresa MAIS LENTA, nao da soma de todas."""
         nome = ent["nome"]
         print(f"--- {nome} ---")
-        dados = financeiro.coletar_dados_empresa(ent)
+        dados = financeiro.coletar_dados_empresa(ent, corrigir_parciais=False)
         client = dados["client"]
         cache_fornecedor = _carregar_cache_nomes(nome)
         banco_por_ncc = {c["nCodCC"]: config.BANCOS.get(c.get("codigo_banco"), c.get("codigo_banco")) for c in dados["contas"]}
@@ -1144,13 +1144,45 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
             if c.get("inativo") == "N" and c.get("codigo_banco") in codigos_banco
             and financeiro._e_conta_operacional(c.get("descricao"))
         ]
+        # Etapa 2 (desempenho, 2026-12-15): 3 grupos de chamadas de METODOS diferentes rodam ao mesmo tempo:
+        # (a) saldo parcial dos titulos PAGTO PARCIAL (ListarMovimentos), (b) nomes dos fornecedores/clientes
+        # (ConsultarCliente ou listagem em lote) e (c) saldo de cada conta (ListarExtrato).
+        datas_set = set(datas_horizonte)
+        codigos_nome = set()
+        for abertos in (dados["pagar_abertos"], dados["receber_abertos"]):
+            for t in abertos:
+                d_ = t.get("data_previsao")
+                if d_ in datas_set or d_ == previsao:
+                    codigos_nome.add(t.get("codigo_cliente_fornecedor"))
+                else:
+                    dt_ = _parse_data(d_)
+                    if dt_ and dt_ < hoje:
+                        codigos_nome.add(t.get("codigo_cliente_fornecedor"))
+
+        def _parciais():
+            financeiro.corrigir_parciais(client, "pagar", dados["pagar_abertos"])
+            financeiro.corrigir_parciais(client, "receber", dados["receber_abertos"])
+
+        def _saldos():
+            out = {}
+            for c in contas_op:
+                try:
+                    out[c["nCodCC"]] = financeiro.buscar_saldo_atual(client, c["nCodCC"], hoje_str)
+                except OmieError as e:
+                    print(f"  [AVISO {nome}/{c.get('descricao')}] {e}")
+                    out[c["nCodCC"]] = None
+            return out
+        with ThreadPoolExecutor(max_workers=3) as ex2:
+            f_parc = ex2.submit(_parciais)
+            f_nomes = ex2.submit(financeiro.completar_nomes, client, codigos_nome, cache_fornecedor)
+            f_saldos = ex2.submit(_saldos)
+            f_parc.result()
+            f_nomes.result()
+            saldos_contas = f_saldos.result()
+
         contas_info = {}
         for c in contas_op:
-            try:
-                saldo = financeiro.buscar_saldo_atual(client, c["nCodCC"], hoje_str)
-            except OmieError as e:
-                print(f"  [AVISO {nome}/{c.get('descricao')}] {e}")
-                saldo = None
+            saldo = saldos_contas.get(c["nCodCC"])
             contas_info[c["nCodCC"]] = {
                 "banco": config.BANCOS.get(c.get("codigo_banco"), c.get("codigo_banco")),
                 "conta": c.get("descricao", ""),

@@ -31,6 +31,9 @@ import config
 from omie_client import OmieClient, OmieError
 
 SAIDA_DIR = "saida"
+# Desempenho (2026-12-15): o Omie aceita ate 500 registros por pagina nas listagens de titulos/categorias;
+# com 100 a Matriz precisava de ~33 chamadas so para os titulos (cada uma com pausa de 0,3 s).
+REGISTROS_POR_PAGINA = 500
 
 
 def buscar_categorias(client):
@@ -41,7 +44,7 @@ def buscar_categorias(client):
         corpo = client.chamar(
             config.ENDPOINTS["categoria"],
             "ListarCategorias",
-            {"pagina": pagina, "registros_por_pagina": 100},
+            {"pagina": pagina, "registros_por_pagina": REGISTROS_POR_PAGINA},
         )
         registros = corpo.get("categoria_cadastro", [])
         if not registros:
@@ -218,7 +221,7 @@ _CONFIG_TITULOS = {
 }
 
 
-def buscar_titulos_abertos(client, tipo, status="EMABERTO"):
+def buscar_titulos_abertos(client, tipo, status="EMABERTO", corrigir_parciais=True):
     """Titulos (a pagar ou a receber) ainda nao quitados (status_titulo em
     CANCELADO/PAGO/RECEBIDO/LIQUIDADO/EMABERTO/PAGTO_PARCIAL/VENCEHOJE/
     AVENCER/ATRASADO - confirmado contra a API real). "EMABERTO" cobre tudo
@@ -234,7 +237,7 @@ def buscar_titulos_abertos(client, tipo, status="EMABERTO"):
         corpo = client.chamar(
             config.ENDPOINTS[endpoint_key],
             call,
-            {"pagina": pagina, "registros_por_pagina": 100, "filtrar_por_status": status},
+            {"pagina": pagina, "registros_por_pagina": REGISTROS_POR_PAGINA, "filtrar_por_status": status},
         )
         titulos.extend(corpo.get(campo_lista, []))
         total_paginas = corpo.get("total_de_paginas", 1)
@@ -246,8 +249,15 @@ def buscar_titulos_abertos(client, tipo, status="EMABERTO"):
         # ja quitado (ex.: BC Alimentos/Pura Fruta, R$233.980,11, status
         # RECEBIDO) - aparecia como atrasado. Tira o que nao esta em aberto.
         titulos = [t for t in titulos if t.get("status_titulo") not in ("RECEBIDO", "PAGO", "LIQUIDADO", "CANCELADO")]
-        _usar_saldo_dos_parciais(client, tipo, titulos)
+        if corrigir_parciais:
+            _usar_saldo_dos_parciais(client, tipo, titulos)
     return titulos
+
+
+def corrigir_parciais(client, tipo, titulos):
+    """Versao publica de _usar_saldo_dos_parciais (para quem busca os titulos com
+    corrigir_parciais=False e quer fazer a correcao em paralelo com outras chamadas)."""
+    _usar_saldo_dos_parciais(client, tipo, titulos)
 
 
 def _usar_saldo_dos_parciais(client, tipo, titulos):
@@ -312,6 +322,47 @@ def resolver_nome_fornecedor(client, codigo_cliente_fornecedor, cache):
     return nome
 
 
+def _nomes_em_lote(client, faltam, cache):
+    """Preenche o cache listando clientes (ListarClientesResumido, 100 por pagina) em vez de uma
+    consulta por fornecedor. Para assim que acha todos os codigos que faltam. Se o cadastro for muito
+    maior que a lista de nomes que faltam, desiste na 1a pagina (consultar um a um sai mais barato)."""
+    faltam = set(faltam)
+    pagina = 1
+    while faltam:
+        try:
+            corpo = client.chamar(
+                config.ENDPOINTS["clientes"], "ListarClientesResumido",
+                {"pagina": pagina, "registros_por_pagina": 100, "apenas_importado_api": "N"},
+            )
+        except OmieError:
+            return
+        for c in corpo.get("clientes_cadastro_resumido", []):
+            cod = c.get("codigo_cliente")
+            if cod in faltam:
+                nome = c.get("nome_fantasia") or c.get("razao_social")
+                if nome:
+                    cache[cod] = _desfazer_entidades_html(nome)
+                    faltam.discard(cod)
+        total = corpo.get("total_de_paginas", 1)
+        if pagina >= total:
+            return
+        if pagina == 1 and len(faltam) < 0.8 * total:
+            return
+        pagina += 1
+
+
+def completar_nomes(client, codigos, cache, limiar_lote=60):
+    """Garante no cache o nome de todos os codigos (fornecedor/cliente) pedidos. Poucos faltando:
+    ConsultarCliente um a um. Muitos faltando (cache frio, ex.: site na nuvem recem-acordado): lista o
+    cadastro em lote, bem mais rapido que centenas de consultas."""
+    faltam = {c for c in codigos if c is not None and c not in cache}
+    if len(faltam) > limiar_lote:
+        _nomes_em_lote(client, faltam, cache)
+    for c in sorted(faltam):
+        if c not in cache:
+            resolver_nome_fornecedor(client, c, cache)
+
+
 def titulos_no_dia(entidades, tipo, data_previsao):
     """Para cada conta configurada: titulos (pagar ou receber) em aberto
     cuja data_previsao (previsao de pagamento/recebimento - o que a
@@ -361,23 +412,36 @@ def contas_a_receber_no_dia(entidades, data_previsao):
     return titulos_no_dia(entidades, "receber", data_previsao)
 
 
-def coletar_dados_empresa(ent):
+def coletar_dados_empresa(ent, corrigir_parciais=True):
     """Uma UNICA passada de coleta por empresa: contas correntes (registro
     completo), categorias e TODOS os titulos abertos (pagar e receber).
     Usada por relatorios que precisam de mais de uma visao dos mesmos
     dados (ex: saldo por conta + detalhe de amanha + projecao de N dias)
     sem repetir a mesma busca varias vezes - relevante pra rodar sem
     ninguem olhando (Task Scheduler), onde menos chamadas = menos risco
-    de bloqueio por "consumo indevido" (ver omie_client.py)."""
+    de bloqueio por "consumo indevido" (ver omie_client.py).
+
+    Desempenho (2026-12-15): as 4 buscas sao METODOS diferentes da mesma conta, entao rodam ao mesmo
+    tempo (o Omie so recusa o MESMO metodo simultaneo na mesma conta). corrigir_parciais=False deixa a
+    correcao dos titulos PAGTO PARCIAL para quem chamou (relatorio_diario faz em paralelo com os nomes)."""
+    from concurrent.futures import ThreadPoolExecutor
     client = OmieClient(ent["app_key"], ent["app_secret"], nome_conta=ent["nome"])
-    contas = buscar_contas_correntes_detalhado(client)
-    try:
-        categorias_por_codigo = {c["codigo"]: c for c in buscar_categorias(client)}
-    except OmieError as e:
-        print(f"  [AVISO {ent['nome']}] nao consegui buscar categorias ({e})")
-        categorias_por_codigo = {}
-    pagar_abertos = buscar_titulos_abertos(client, "pagar")
-    receber_abertos = buscar_titulos_abertos(client, "receber")
+
+    def _categorias():
+        try:
+            return {c["codigo"]: c for c in buscar_categorias(client)}
+        except OmieError as e:
+            print(f"  [AVISO {ent['nome']}] nao consegui buscar categorias ({e})")
+            return {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_contas = ex.submit(buscar_contas_correntes_detalhado, client)
+        f_cat = ex.submit(_categorias)
+        f_pagar = ex.submit(buscar_titulos_abertos, client, "pagar", "EMABERTO", corrigir_parciais)
+        f_receber = ex.submit(buscar_titulos_abertos, client, "receber", "EMABERTO", corrigir_parciais)
+        contas = f_contas.result()
+        categorias_por_codigo = f_cat.result()
+        pagar_abertos = f_pagar.result()
+        receber_abertos = f_receber.result()
     return {
         "empresa": ent["nome"],
         "client": client,
