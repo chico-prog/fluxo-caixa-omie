@@ -534,7 +534,16 @@ CSS_EXTRA = """
   table.filtrando .loja-nota{display:none;}
   tr.detalhe.oculto{display:none !important;}
   table.filtrando td.cs{color:var(--ink-faint); font-weight:400;}
+  .painel .list-row .entra{flex:none; align-self:center; margin:0; accent-color:var(--accent); cursor:pointer;}
+  .painel .list-row .entra + .quem{flex:1;}
+  .painel .list-row.fora .quem, .painel .list-row.fora .val{opacity:.45; text-decoration:line-through;}
+  .fora-resumo{display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:0 0 14px; padding:12px 16px; background:var(--warning-soft); border:1px solid var(--line-strong); border-left:3px solid var(--warning); border-radius:8px; font-family:"IBM Plex Sans", sans-serif;}
+  .fora-resumo[hidden]{display:none;}
+  .fora-resumo .fora-tit{flex-basis:100%; font-size:13px; font-weight:600; color:var(--ink);}
+  .fora-resumo button{padding:5px 12px; border:1px solid var(--line-strong); border-radius:999px; background:var(--surface); color:var(--ink); font-family:"IBM Plex Sans", sans-serif; font-size:12px; cursor:pointer;}
+  .fora-resumo button.tudo{font-weight:600; color:var(--accent);}
   @media (max-width:760px){ .painel-grid{grid-template-columns:1fr;} }
+  @media print{ .entra{display:none;} }
   @media print{ .chev{display:none;} .dica{display:none;} .filtro{display:none;} }
 """
 
@@ -598,6 +607,7 @@ JS_PAINEIS = r"""
           r.style.display = ok ? "" : "none";
           if (!ok) return;
           visiveis++;
+          if (r.classList.contains("fora")) return;
           soma += num(r.querySelector(".val").textContent);
           var cat = r.querySelector(".cat"), m = /(\d+) títulos/.exec(cat ? cat.textContent : "");
           titulos += m ? parseInt(m[1], 10) : 1;
@@ -689,14 +699,16 @@ JS_FILTRO = r"""
     linhas.forEach(function (tr) {
       var d = dados[tr.getAttribute("data-dia")] || {p: [], r: []};
       var p = 0, r = 0;
-      d.p.forEach(function (it) { if (casa(it[2], tokens)) { p += it[1]; nomes[it[0]] = 1; } });
-      d.r.forEach(function (it) { if (casa(it[2], tokens)) { r += it[1]; nomes[it[0]] = 1; } });
+      var dia = tr.getAttribute("data-dia"), tem = false;
+      function fora(t, n) { return window.estaFora ? window.estaFora(dia, t, n) : false; }
+      d.p.forEach(function (it) { if (casa(it[2], tokens)) { tem = true; nomes[it[0]] = 1; if (!fora("p", it[0])) p += it[1]; } });
+      d.r.forEach(function (it) { if (casa(it[2], tokens)) { tem = true; nomes[it[0]] = 1; if (!fora("r", it[0])) r += it[1]; } });
       tr.querySelector(".cp").textContent = fmt.format(p);
       tr.querySelector(".cr").textContent = fmt.format(r);
       var cs = tr.querySelector(".cs");
       cs.textContent = "—";
       cs.classList.remove("neg");
-      var vazio = p === 0 && r === 0;
+      var vazio = !tem;
       tr.hidden = vazio;
       if (!vazio) dias++;
       totP += p; totR += r;
@@ -800,6 +812,203 @@ JS_FILTRO_ATRASO = r"""
   campo.addEventListener("keydown", function (e) { if (e.key === "Escape") { campo.value = ""; aplicar(); } });
   limpar.addEventListener("click", function () { campo.value = ""; aplicar(); campo.focus(); });
   barra.hidden = false;
+})();
+"""
+
+
+# Escolher o que entra na conta (pedido do Chico, 2026-12-30): caixinha em cada lancamento da tabela
+# consolidada (desmarcado = fora) e botao para tirar um nome de todos os dias. So muda a tela deste
+# navegador (localStorage); nao grava nada no Omie.
+JS_ESCOLHA = r"""
+(function () {
+  var tag = document.getElementById("dados-filtro");
+  var tab = document.getElementById("tab-consolidado");
+  var barra = document.getElementById("filtro-barra");
+  if (!tag || !tab || !barra) return;
+  var dados;
+  try { dados = JSON.parse(tag.textContent); } catch (e) { return; }
+  var campo = document.getElementById("filtro-nome");
+  var limpar = document.getElementById("filtro-limpar");
+  var fmt = new Intl.NumberFormat("pt-BR", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  var CHAVE = "fluxo_fora_v1", fora = {};
+  try { fora = JSON.parse(localStorage.getItem(CHAVE)) || {}; } catch (e) { fora = {}; }
+  function norm(s) { return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase(); }
+  function num(s) { return parseFloat(String(s).replace(/\./g, "").replace(",", ".")) || 0; }
+  function chave(d, t, n) { return d + "|" + t + "|" + n; }
+  function estaFora(d, t, n) { return !!(fora[chave(d, t, n)] || fora[chave("*", t, n)]); }
+  window.estaFora = estaFora;
+  function salvar() { try { localStorage.setItem(CHAVE, JSON.stringify(fora)); } catch (e) {} }
+
+  var linhas = Array.prototype.slice.call(tab.querySelectorAll("tbody tr[data-dia]"));
+  var datas = {};
+  linhas.forEach(function (tr) {
+    datas[tr.getAttribute("data-dia")] = 1;
+    ["cp", "cr", "cs"].forEach(function (c) {
+      var td = tr.querySelector("." + c);
+      td.setAttribute("data-base", td.textContent);
+    });
+  });
+  // escolhas de um dia que ja saiu da tabela sao descartadas; as de "todos os dias" ficam
+  Object.keys(fora).forEach(function (k) {
+    var d = k.split("|")[0];
+    if (d !== "*" && !datas[d]) delete fora[k];
+  });
+
+  var caixas = [], paineis = [];
+  linhas.forEach(function (tr) {
+    var det = tr.nextElementSibling;
+    if (!det || !det.classList.contains("detalhe")) return;
+    var data = tr.getAttribute("data-dia");
+    Array.prototype.forEach.call(det.querySelectorAll(".painel"), function (p, i) {
+      var tipo = i === 0 ? "p" : "r";
+      var corpo = p.querySelector(".painel-corpo"), spans = p.querySelectorAll(".painel-head span");
+      if (!corpo || spans.length < 2) return;
+      p._tit = spans[0].textContent;
+      p._val = spans[1].textContent;
+      paineis.push(p);
+      Array.prototype.forEach.call(corpo.querySelectorAll(".list-row"), function (row) {
+        var q = row.querySelector(".quem");
+        var nome = q.firstChild.textContent;
+        var cx = document.createElement("input");
+        cx.type = "checkbox";
+        cx.className = "entra";
+        cx.title = "Marcado = entra na conta";
+        cx.setAttribute("aria-label", "Considerar " + nome + " em " + data);
+        row.insertBefore(cx, q);
+        cx.addEventListener("change", function () { mudar(data, tipo, nome, cx.checked); });
+        caixas.push({cx: cx, row: row, data: data, tipo: tipo, nome: nome});
+      });
+    });
+  });
+
+  function mudar(data, tipo, nome, entra) {
+    if (!entra) {
+      fora[chave(data, tipo, nome)] = 1;
+    } else {
+      if (fora[chave("*", tipo, nome)]) {   // estava fora em todos os dias: volta so este
+        delete fora[chave("*", tipo, nome)];
+        Object.keys(dados).forEach(function (d) {
+          if (d !== data && dados[d][tipo].some(function (it) { return it[0] === nome; })) fora[chave(d, tipo, nome)] = 1;
+        });
+      }
+      delete fora[chave(data, tipo, nome)];
+    }
+    salvar();
+    atualizar();
+  }
+
+  var resumo = document.createElement("div");
+  resumo.className = "fora-resumo";
+  resumo.hidden = true;
+  barra.parentNode.insertBefore(resumo, barra.nextSibling);
+
+  function botao(texto, classe, acao) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = texto;
+    if (classe) b.className = classe;
+    b.addEventListener("click", acao);
+    return b;
+  }
+
+  function montarResumo(totP, totR) {
+    var chaves = Object.keys(fora).sort();
+    resumo.textContent = "";
+    resumo.hidden = !chaves.length;
+    if (!chaves.length) return;
+    var t = document.createElement("div");
+    t.className = "fora-tit";
+    t.textContent = "Fora da conta: a pagar R$ " + fmt.format(totP) + " · a receber R$ " + fmt.format(totR) +
+      ". O saldo projetado abaixo já considera isso.";
+    resumo.appendChild(t);
+    chaves.forEach(function (k) {
+      var partes = k.split("|"), d = partes[0], tipo = partes[1], nome = partes.slice(2).join("|");
+      var rotulo = nome + " — " + (tipo === "p" ? "a pagar" : "a receber") + " " +
+        (d === "*" ? "(todos os dias)" : d.slice(0, 5)) + "  ✕";
+      resumo.appendChild(botao(rotulo, "chip", function () { delete fora[k]; salvar(); atualizar(); }));
+    });
+    resumo.appendChild(botao("Voltar tudo para a conta", "tudo", function () { fora = {}; salvar(); atualizar(); }));
+  }
+
+  function atualizar() {
+    var ajuste = 0, totP = 0, totR = 0;
+    linhas.forEach(function (tr) {
+      var data = tr.getAttribute("data-dia"), d = dados[data] || {p: [], r: []};
+      var exP = 0, exR = 0;
+      d.p.forEach(function (it) { if (estaFora(data, "p", it[0])) exP += it[1]; });
+      d.r.forEach(function (it) { if (estaFora(data, "r", it[0])) exR += it[1]; });
+      ajuste += exP - exR;
+      totP += exP;
+      totR += exR;
+      var cp = tr.querySelector(".cp"), cr = tr.querySelector(".cr"), cs = tr.querySelector(".cs");
+      var saldo = num(cs.getAttribute("data-base")) + ajuste;
+      [[cp, num(cp.getAttribute("data-base")) - exP], [cr, num(cr.getAttribute("data-base")) - exR], [cs, saldo]].forEach(function (x) {
+        var txt = fmt.format(Math.abs(x[1]) < 0.005 ? 0 : x[1]);
+        x[0].setAttribute("data-orig", txt);
+        x[0].textContent = txt;
+      });
+      cs.classList.toggle("neg", saldo < -0.005);
+      if (saldo < -0.005) tr.setAttribute("data-neg", "1"); else tr.removeAttribute("data-neg");
+    });
+    caixas.forEach(function (c) {
+      var dentro = !estaFora(c.data, c.tipo, c.nome);
+      c.cx.checked = dentro;
+      c.row.classList.toggle("fora", !dentro);
+    });
+    paineis.forEach(function (p) {
+      var soma = 0, algumFora = false;
+      Array.prototype.forEach.call(p.querySelectorAll(".list-row"), function (r) {
+        if (r.classList.contains("fora")) { algumFora = true; return; }
+        soma += num(r.querySelector(".val").textContent);
+      });
+      var span = p.querySelectorAll(".painel-head span")[1];
+      if (p._orig === undefined) p._orig = p._val;
+      p._val = algumFora ? fmt.format(soma) : p._orig;
+      span.textContent = p._val;
+    });
+    montarResumo(totP, totR);
+    if (campo.value.trim()) campo.dispatchEvent(new Event("input"));
+  }
+
+  // com um nome digitado no filtro: tirar (ou voltar) esse nome em todos os dias
+  function doFiltro() {
+    var tokens = norm(campo.value).trim().split(/\s+/), achados = [];
+    var visto = {};
+    Object.keys(dados).forEach(function (d) {
+      ["p", "r"].forEach(function (t) {
+        dados[d][t].forEach(function (it) {
+          if (!visto[t + "|" + it[0]] && window.casaFiltro(norm(it[0]), tokens)) {
+            visto[t + "|" + it[0]] = 1;
+            achados.push([t, it[0]]);
+          }
+        });
+      });
+    });
+    return achados;
+  }
+  var tirar = botao("Tirar da conta (todos os dias)", "", function () {
+    doFiltro().forEach(function (x) { fora[chave("*", x[0], x[1])] = 1; });
+    salvar();
+    atualizar();
+  });
+  var voltar = botao("Voltar para a conta", "", function () {
+    doFiltro().forEach(function (x) {
+      Object.keys(fora).forEach(function (k) {
+        if (k.slice(k.indexOf("|") + 1) === x[0] + "|" + x[1]) delete fora[k];
+      });
+    });
+    salvar();
+    atualizar();
+  });
+  var info = document.getElementById("filtro-info");
+  barra.insertBefore(tirar, info);
+  barra.insertBefore(voltar, info);
+  function mostrarBotoes() { tirar.hidden = voltar.hidden = !campo.value.trim(); }
+  campo.addEventListener("input", mostrarBotoes);
+  campo.addEventListener("keydown", function () { setTimeout(mostrarBotoes, 0); });
+  limpar.addEventListener("click", mostrarBotoes);
+  mostrarBotoes();
+  atualizar();
 })();
 """
 
@@ -1031,7 +1240,7 @@ TEMPLATE = """<!doctype html>
   </div>
 
   <div class="section-title">Situação consolidada do grupo (acumulada)</div>
-  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber. Para ver só um cliente ou fornecedor, digite o nome no campo abaixo (o <b>%</b> vale por qualquer texto: <i>bh%contagem</i>).</p>
+  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber. Para ver só um cliente ou fornecedor, digite o nome no campo abaixo (o <b>%</b> vale por qualquer texto: <i>bh%contagem</i>). Desmarque a caixinha de um lançamento para tirá-lo da conta (vale só neste navegador; não muda nada no Omie).</p>
   <div class="filtro" id="filtro-barra" hidden>
     <input id="filtro-nome" type="search" placeholder="Filtrar por cliente ou fornecedor… (% = qualquer texto)" autocomplete="off" aria-label="Filtrar por cliente ou fornecedor">
     <button type="button" id="filtro-limpar">Limpar</button>
@@ -1419,7 +1628,7 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
         linhas_atrasados=linhas_atrasados,
         dados_filtro_atraso=dados_filtro_atraso,
         css_extra=CSS_EXTRA,
-        js_toggle=JS_TOGGLE + JS_PAINEIS + JS_FILTRO + JS_FILTRO_ATRASO,
+        js_toggle=JS_TOGGLE + JS_PAINEIS + JS_FILTRO + JS_ESCOLHA + JS_FILTRO_ATRASO,
         linhas_bordero=_linhas_bordero(bordero_pagar),
         linhas_divergencias=linhas_divergencias,
     )

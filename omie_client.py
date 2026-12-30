@@ -21,6 +21,13 @@ class OmieError(Exception):
     pass
 
 
+# Falha do SERVIDOR do Omie (achado real, 2026-12-22: "SOAP-ERROR: Broken response from Application
+# Server" derrubou o relatorio inteiro do site). So CONSULTAS tentam de novo; gravacao nunca repete
+# sozinha (risco de lancar duas vezes).
+_PREFIXOS_LEITURA = ("Listar", "Consultar", "Pesquisar", "Obter")
+TENTATIVAS_FALHA_SERVIDOR = 5
+
+
 class OmieClient:
     def __init__(self, app_key, app_secret, nome_conta=""):
         self.app_key = app_key
@@ -36,7 +43,9 @@ class OmieClient:
             "app_secret": self.app_secret,
             "param": [param],
         }
+        leitura = call.startswith(_PREFIXOS_LEITURA)
         for tentativa in range(1, tentativas + 1):
+            pode_repetir_servidor = leitura and tentativa < min(tentativas, TENTATIVAS_FALHA_SERVIDOR)
             try:
                 resp = requests.post(endpoint, json=payload, timeout=60)
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
@@ -49,6 +58,9 @@ class OmieClient:
             try:
                 data = resp.json()
             except ValueError:
+                if resp.status_code >= 500 and pode_repetir_servidor:
+                    time.sleep(5 * tentativa)
+                    continue
                 resp.raise_for_status()
                 raise OmieError(
                     f"[{self.nome_conta}] {call}: resposta nao-JSON inesperada: {resp.text[:300]}"
@@ -63,6 +75,13 @@ class OmieClient:
                     match = re.search(r"(\d+)\s*segundos?", msg)
                     espera = int(match.group(1)) + 2 if match else min(30, 3 * tentativa)
                     time.sleep(espera)
+                    continue
+                falha_servidor = (
+                    "soap-error" in msg_lower or "broken response" in msg_lower
+                    or "SOAP-ENV:Server" in str(data.get("faultcode", ""))
+                )
+                if falha_servidor and pode_repetir_servidor:
+                    time.sleep(5 * tentativa)
                     continue
                 raise OmieError(f"[{self.nome_conta}] {call}: {msg} (codigo {data.get('faultcode')})")
             resp.raise_for_status()
