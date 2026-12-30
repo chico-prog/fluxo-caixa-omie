@@ -537,13 +537,24 @@ CSS_EXTRA = """
   .painel .list-row .entra{flex:none; align-self:center; margin:0; accent-color:var(--accent); cursor:pointer;}
   .painel .list-row .entra + .quem{flex:1;}
   .painel .list-row.fora .quem, .painel .list-row.fora .val{opacity:.45; text-decoration:line-through;}
+  .painel .list-row.fora.movido .quem{opacity:1; text-decoration:none;}
+  .painel .list-row.vindo{background:var(--warning-soft);}
+  .painel .list-row .mov-nota{display:block; font-size:10.5px; font-weight:600; color:var(--warning);}
+  .painel .list-row .mov-nota[hidden]{display:none;}
+  .painel .list-row .mv{display:inline-block; margin:3px 10px 0 0; padding:0; border:0; background:none; color:var(--accent); font-family:"IBM Plex Sans", sans-serif; font-size:11px; text-decoration:underline; cursor:pointer;}
+  .painel .list-row .mv-data{display:block; margin-top:4px; padding:3px 8px; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface); color:var(--ink); font-family:"IBM Plex Sans", sans-serif; font-size:12px;}
+  .painel .list-empty[hidden]{display:none;}
+  tr.recebeu td:first-child .dsem::after{content:" ↷"; color:var(--warning); font-weight:700;}
+  table.bordero input.aprovado{margin:0 8px 0 0; vertical-align:-2px; accent-color:var(--accent); cursor:pointer;}
+  table.bordero tr.ok td{background:var(--accent-soft);}
+  .bordero-resumo{margin:0 0 10px; font-family:"IBM Plex Sans", sans-serif; font-size:13px; font-weight:600; color:var(--ink-muted);}
   .fora-resumo{display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:0 0 14px; padding:12px 16px; background:var(--warning-soft); border:1px solid var(--line-strong); border-left:3px solid var(--warning); border-radius:8px; font-family:"IBM Plex Sans", sans-serif;}
   .fora-resumo[hidden]{display:none;}
   .fora-resumo .fora-tit{flex-basis:100%; font-size:13px; font-weight:600; color:var(--ink);}
   .fora-resumo button{padding:5px 12px; border:1px solid var(--line-strong); border-radius:999px; background:var(--surface); color:var(--ink); font-family:"IBM Plex Sans", sans-serif; font-size:12px; cursor:pointer;}
   .fora-resumo button.tudo{font-weight:600; color:var(--accent);}
   @media (max-width:760px){ .painel-grid{grid-template-columns:1fr;} }
-  @media print{ .entra{display:none;} }
+  @media print{ .entra, .mv, .mv-data{display:none !important;} }
   @media print{ .chev{display:none;} .dica{display:none;} .filtro{display:none;} }
 """
 
@@ -699,10 +710,10 @@ JS_FILTRO = r"""
     linhas.forEach(function (tr) {
       var d = dados[tr.getAttribute("data-dia")] || {p: [], r: []};
       var p = 0, r = 0;
-      var dia = tr.getAttribute("data-dia"), tem = false;
-      function fora(t, n) { return window.estaFora ? window.estaFora(dia, t, n) : false; }
-      d.p.forEach(function (it) { if (casa(it[2], tokens)) { tem = true; nomes[it[0]] = 1; if (!fora("p", it[0])) p += it[1]; } });
-      d.r.forEach(function (it) { if (casa(it[2], tokens)) { tem = true; nomes[it[0]] = 1; if (!fora("r", it[0])) r += it[1]; } });
+      var tem = false;
+      if (window.itensDia) d = window.itensDia(tr.getAttribute("data-dia"));   // considera ajustes do usuario
+      d.p.forEach(function (it) { if (casa(it[2], tokens)) { tem = true; nomes[it[0]] = 1; if (it[3] !== false) p += it[1]; } });
+      d.r.forEach(function (it) { if (casa(it[2], tokens)) { tem = true; nomes[it[0]] = 1; if (it[3] !== false) r += it[1]; } });
       tr.querySelector(".cp").textContent = fmt.format(p);
       tr.querySelector(".cr").textContent = fmt.format(r);
       var cs = tr.querySelector(".cs");
@@ -817,8 +828,8 @@ JS_FILTRO_ATRASO = r"""
 
 
 # Escolher o que entra na conta (pedido do Chico, 2026-12-30): caixinha em cada lancamento da tabela
-# consolidada (desmarcado = fora) e botao para tirar um nome de todos os dias. So muda a tela deste
-# navegador (localStorage); nao grava nada no Omie.
+# consolidada (desmarcado = fora), "mudar data" (joga o lancamento para outro dia) e botao para tirar um
+# nome de todos os dias. So muda a tela deste navegador (localStorage); nao grava nada no Omie.
 JS_ESCOLHA = r"""
 (function () {
   var tag = document.getElementById("dados-filtro");
@@ -827,144 +838,337 @@ JS_ESCOLHA = r"""
   if (!tag || !tab || !barra) return;
   var dados;
   try { dados = JSON.parse(tag.textContent); } catch (e) { return; }
+  var atraso = {};
+  try { atraso = JSON.parse(document.getElementById("dados-filtro-atraso").textContent); } catch (e) {}
   var campo = document.getElementById("filtro-nome");
   var limpar = document.getElementById("filtro-limpar");
   var fmt = new Intl.NumberFormat("pt-BR", {minimumFractionDigits: 2, maximumFractionDigits: 2});
-  var CHAVE = "fluxo_fora_v1", fora = {};
+  var CHAVE = "fluxo_fora_v1", CHAVE_M = "fluxo_mover_v1", fora = {}, mover = {};
   try { fora = JSON.parse(localStorage.getItem(CHAVE)) || {}; } catch (e) { fora = {}; }
+  try { mover = JSON.parse(localStorage.getItem(CHAVE_M)) || {}; } catch (e) { mover = {}; }
   function norm(s) { return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase(); }
   function num(s) { return parseFloat(String(s).replace(/\./g, "").replace(",", ".")) || 0; }
   function chave(d, t, n) { return d + "|" + t + "|" + n; }
+  function partes(k) { var x = k.split("|"); return {d: x[0], t: x[1], n: x.slice(2).join("|")}; }
+  function ord(d) { return d.slice(6) + d.slice(3, 5) + d.slice(0, 2); }
+  function iso(d) { return d.slice(6) + "-" + d.slice(3, 5) + "-" + d.slice(0, 2); }
+  function br(v) { return v.slice(8) + "/" + v.slice(5, 7) + "/" + v.slice(0, 4); }
+  function titulos(cat) { var m = /(\d+) títulos/.exec(cat || ""); return m ? parseInt(m[1], 10) : 1; }
   function estaFora(d, t, n) { return !!(fora[chave(d, t, n)] || fora[chave("*", t, n)]); }
-  window.estaFora = estaFora;
-  function salvar() { try { localStorage.setItem(CHAVE, JSON.stringify(fora)); } catch (e) {} }
+  function movido(d, t, n) { return !!mover[chave(d, t, n)] && !estaFora(d, t, n); }
+  function salvar() {
+    try {
+      localStorage.setItem(CHAVE, JSON.stringify(fora));
+      localStorage.setItem(CHAVE_M, JSON.stringify(mover));
+    } catch (e) {}
+  }
 
   var linhas = Array.prototype.slice.call(tab.querySelectorAll("tbody tr[data-dia]"));
-  var datas = {};
+  var datas = {}, porData = {};
   linhas.forEach(function (tr) {
     datas[tr.getAttribute("data-dia")] = 1;
+    porData[tr.getAttribute("data-dia")] = tr;
     ["cp", "cr", "cs"].forEach(function (c) {
       var td = tr.querySelector("." + c);
       td.setAttribute("data-base", td.textContent);
     });
   });
+  var primeiro = linhas[0].getAttribute("data-dia");
+  var ultimo = linhas[linhas.length - 1].getAttribute("data-dia");
+  function valorNoDia(d, t, n) {
+    var achado = null;
+    ((dados[d] || {})[t] || []).forEach(function (it) { if (it[0] === n) achado = it[1]; });
+    return achado;
+  }
+
   // escolhas de um dia que ja saiu da tabela sao descartadas; as de "todos os dias" ficam
   Object.keys(fora).forEach(function (k) {
     var d = k.split("|")[0];
     if (d !== "*" && !datas[d]) delete fora[k];
   });
+  // mudanca de data: vale enquanto o destino nao passou e o titulo continua em aberto. Depois que o dia
+  // original passa, o titulo so continua valendo se o mesmo nome ainda aparece no quadro "Em atraso".
+  var emAtraso = {};
+  Object.keys(atraso).forEach(function (emp) {
+    ["p", "r"].forEach(function (t) {
+      (atraso[emp][t] || []).forEach(function (it) { emAtraso[t + "|" + it[0]] = (emAtraso[t + "|" + it[0]] || 0) + it[1]; });
+    });
+  });
+  Object.keys(mover).sort().forEach(function (k) {
+    var x = partes(k), m = mover[k];
+    if (ord(m.para) < ord(primeiro)) { delete mover[k]; return; }
+    if (datas[x.d]) {
+      if (valorNoDia(x.d, x.t, x.n) === null) delete mover[k];
+      return;
+    }
+    var c = x.t + "|" + x.n;
+    if ((emAtraso[c] || 0) >= m.valor - 0.01) emAtraso[c] -= m.valor; else delete mover[k];
+  });
+  salvar();
+
+  function valorMovido(k) {
+    var x = partes(k), v = datas[x.d] ? valorNoDia(x.d, x.t, x.n) : null;
+    return v === null ? mover[k].valor : v;
+  }
+  // [nome, valor, nome normalizado, entra na conta, veio de outra data]
+  function itensDia(data) {
+    var res = {p: [], r: []};
+    ["p", "r"].forEach(function (t) {
+      ((dados[data] || {})[t] || []).forEach(function (it) {
+        res[t].push([it[0], it[1], norm(it[0]), !(estaFora(data, t, it[0]) || movido(data, t, it[0])), false]);
+      });
+    });
+    Object.keys(mover).forEach(function (k) {
+      var x = partes(k);
+      if (mover[k].para !== data || estaFora(x.d, x.t, x.n)) return;
+      res[x.t].push([x.n, valorMovido(k), norm(x.n), true, true]);
+    });
+    return res;
+  }
+  window.itensDia = itensDia;
+
+  function elemento(tagName, classe, texto) {
+    var e = document.createElement(tagName);
+    if (classe) e.className = classe;
+    if (texto !== undefined) e.textContent = texto;
+    return e;
+  }
+  function botao(texto, classe, acao) {
+    var b = elemento("button", classe, texto);
+    b.type = "button";
+    b.addEventListener("click", acao);
+    return b;
+  }
+  function caixinha(nome, data, acao) {
+    var cx = elemento("input", "entra");
+    cx.type = "checkbox";
+    cx.title = "Marcado = entra na conta neste dia";
+    cx.setAttribute("aria-label", "Considerar " + nome + " em " + data);
+    cx.addEventListener("change", function () { acao(cx.checked); });
+    return cx;
+  }
+  function pedirData(quem, atual, escolher) {
+    var antigo = quem.querySelector(".mv-data");
+    if (antigo) { antigo.remove(); return; }
+    var inp = elemento("input", "mv-data");
+    inp.type = "date";
+    inp.min = iso(primeiro);
+    inp.value = iso(atual);
+    inp.setAttribute("aria-label", "Nova data");
+    // digitando pelo teclado o navegador avisa "mudou" no meio da data: espera a pessoa terminar
+    var espera = null, feito = false;
+    function aplicar() {
+      clearTimeout(espera);
+      if (feito || !inp.value || inp.value < inp.min) return;
+      feito = true;
+      var escolhida = br(inp.value);
+      inp.remove();
+      escolher(escolhida);
+    }
+    inp.addEventListener("change", function () { clearTimeout(espera); espera = setTimeout(aplicar, 900); });
+    inp.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") aplicar();
+      if (e.key === "Escape") { feito = true; clearTimeout(espera); inp.remove(); }
+    });
+    inp.addEventListener("blur", aplicar);
+    quem.appendChild(inp);
+    inp.focus();
+    if (inp.showPicker) { try { inp.showPicker(); } catch (e) {} }
+  }
+  function definirData(d, t, n, para, cat, valor) {
+    var k = chave(d, t, n);
+    delete fora[k];
+    if (para === d) delete mover[k]; else mover[k] = {para: para, valor: valor, cat: cat};
+    salvar();
+    atualizar();
+  }
+
+  function incluir(data, tipo, nome) {
+    if (fora[chave("*", tipo, nome)]) {   // estava fora em todos os dias: volta so este
+      delete fora[chave("*", tipo, nome)];
+      Object.keys(dados).forEach(function (d) {
+        if (d !== data && dados[d][tipo].some(function (it) { return it[0] === nome; })) fora[chave(d, tipo, nome)] = 1;
+      });
+    }
+    delete fora[chave(data, tipo, nome)];
+  }
+  function marcar(data, tipo, nome, entra) {
+    delete mover[chave(data, tipo, nome)];
+    if (entra) incluir(data, tipo, nome); else fora[chave(data, tipo, nome)] = 1;
+    salvar();
+    atualizar();
+  }
 
   var caixas = [], paineis = [];
+  function prepararPainel(p) {
+    var spans = p.querySelectorAll(".painel-head span");
+    p._base = spans[0].textContent.split(" · ")[0];
+    paineis.push(p);
+  }
   linhas.forEach(function (tr) {
     var det = tr.nextElementSibling;
     if (!det || !det.classList.contains("detalhe")) return;
     var data = tr.getAttribute("data-dia");
     Array.prototype.forEach.call(det.querySelectorAll(".painel"), function (p, i) {
       var tipo = i === 0 ? "p" : "r";
-      var corpo = p.querySelector(".painel-corpo"), spans = p.querySelectorAll(".painel-head span");
-      if (!corpo || spans.length < 2) return;
-      p._tit = spans[0].textContent;
-      p._val = spans[1].textContent;
-      paineis.push(p);
-      Array.prototype.forEach.call(corpo.querySelectorAll(".list-row"), function (row) {
+      prepararPainel(p);
+      Array.prototype.forEach.call(p.querySelectorAll(".list-row"), function (row) {
         var q = row.querySelector(".quem");
         var nome = q.firstChild.textContent;
-        var cx = document.createElement("input");
-        cx.type = "checkbox";
-        cx.className = "entra";
-        cx.title = "Marcado = entra na conta";
-        cx.setAttribute("aria-label", "Considerar " + nome + " em " + data);
+        var cat = q.querySelector(".cat") ? q.querySelector(".cat").textContent : "";
+        var cx = caixinha(nome, data, function (marcado) { marcar(data, tipo, nome, marcado); });
+        var nota = elemento("span", "mov-nota");
+        nota.hidden = true;
         row.insertBefore(cx, q);
-        cx.addEventListener("change", function () { mudar(data, tipo, nome, cx.checked); });
-        caixas.push({cx: cx, row: row, data: data, tipo: tipo, nome: nome});
+        q.appendChild(nota);
+        q.appendChild(botao("mudar data", "mv", function () {
+          var k = chave(data, tipo, nome);
+          pedirData(q, mover[k] ? mover[k].para : data, function (para) {
+            definirData(data, tipo, nome, para, cat, valorNoDia(data, tipo, nome));
+          });
+        }));
+        caixas.push({cx: cx, row: row, nota: nota, data: data, tipo: tipo, nome: nome});
       });
     });
   });
 
-  function mudar(data, tipo, nome, entra) {
-    if (!entra) {
-      fora[chave(data, tipo, nome)] = 1;
-    } else {
-      if (fora[chave("*", tipo, nome)]) {   // estava fora em todos os dias: volta so este
-        delete fora[chave("*", tipo, nome)];
-        Object.keys(dados).forEach(function (d) {
-          if (d !== data && dados[d][tipo].some(function (it) { return it[0] === nome; })) fora[chave(d, tipo, nome)] = 1;
-        });
-      }
-      delete fora[chave(data, tipo, nome)];
-    }
-    salvar();
-    atualizar();
+  // dia sem nenhum lancamento (ex.: fim de semana) passa a abrir quando recebe um de outra data
+  function detalheDe(data) {
+    var tr = porData[data], det = tr.nextElementSibling;
+    if (det && det.classList.contains("detalhe")) return det;
+    var td = tr.cells[0], label = elemento("label", "dia-btn"), chk = elemento("input", "chk");
+    chk.type = "checkbox";
+    chk.setAttribute("aria-label", "Ver fornecedores de " + data);
+    label.appendChild(chk);
+    label.appendChild(elemento("span", "chev", "▸"));
+    while (td.firstChild) label.appendChild(td.firstChild);
+    td.appendChild(label);
+    tr.classList.add("toggle-linha");
+    tr.addEventListener("click", function (e) { if (!e.target.closest("label")) chk.checked = !chk.checked; });
+    det = elemento("tr", "detalhe");
+    var celula = elemento("td"), grade = elemento("div", "painel-grid");
+    celula.colSpan = 4;
+    ["A pagar em ", "A receber em "].forEach(function (titulo) {
+      var p = elemento("div", "painel"), cab = elemento("div", "painel-head");
+      cab.appendChild(elemento("span", "", titulo + data.slice(0, 5)));
+      cab.appendChild(elemento("span", "pv", "—"));
+      p.appendChild(cab);
+      p.appendChild(elemento("div", "list-empty", "Nada previsto."));
+      grade.appendChild(p);
+      prepararPainel(p);
+    });
+    celula.appendChild(grade);
+    det.appendChild(celula);
+    tr.parentNode.insertBefore(det, tr.nextSibling);
+    return det;
   }
 
-  var resumo = document.createElement("div");
-  resumo.className = "fora-resumo";
+  function linhaVinda(k) {
+    var x = partes(k), m = mover[k];
+    var p = detalheDe(m.para).querySelectorAll(".painel")[x.t === "p" ? 0 : 1];
+    var corpo = p.querySelector(".painel-corpo");
+    if (!corpo) { corpo = elemento("div", "painel-corpo"); p.appendChild(corpo); }
+    var row = elemento("div", "list-row vindo"), q = elemento("span", "quem");
+    var cx = caixinha(x.n, m.para, function () { marcar(x.d, x.t, x.n, false); });
+    cx.checked = true;
+    q.appendChild(document.createTextNode(x.n));
+    q.appendChild(elemento("span", "cat", m.cat || ""));
+    q.appendChild(elemento("span", "mov-nota", "veio de " + x.d.slice(0, 5)));
+    q.appendChild(botao("mudar data", "mv", function () {
+      pedirData(q, m.para, function (para) { definirData(x.d, x.t, x.n, para, m.cat, valorMovido(k)); });
+    }));
+    q.appendChild(botao("desfazer", "mv", function () { delete mover[k]; salvar(); atualizar(); }));
+    row.appendChild(cx);
+    row.appendChild(q);
+    row.appendChild(elemento("span", "val", fmt.format(valorMovido(k))));
+    corpo.insertBefore(row, corpo.firstChild);
+  }
+
+  var resumo = elemento("div", "fora-resumo");
   resumo.hidden = true;
   barra.parentNode.insertBefore(resumo, barra.nextSibling);
 
-  function botao(texto, classe, acao) {
-    var b = document.createElement("button");
-    b.type = "button";
-    b.textContent = texto;
-    if (classe) b.className = classe;
-    b.addEventListener("click", acao);
-    return b;
-  }
-
   function montarResumo(totP, totR) {
-    var chaves = Object.keys(fora).sort();
+    var chaves = Object.keys(fora).sort(), movidos = Object.keys(mover).sort();
     resumo.textContent = "";
-    resumo.hidden = !chaves.length;
-    if (!chaves.length) return;
-    var t = document.createElement("div");
-    t.className = "fora-tit";
-    t.textContent = "Fora da conta: a pagar R$ " + fmt.format(totP) + " · a receber R$ " + fmt.format(totR) +
-      ". O saldo projetado abaixo já considera isso.";
-    resumo.appendChild(t);
+    resumo.hidden = !(chaves.length || movidos.length);
+    if (resumo.hidden) return;
+    var texto = [];
+    if (chaves.length) texto.push("fora da conta: a pagar R$ " + fmt.format(totP) + " · a receber R$ " + fmt.format(totR));
+    if (movidos.length) texto.push("mudados de data: " + movidos.length);
+    resumo.appendChild(elemento("div", "fora-tit", "Seus ajustes — " + texto.join(" · ") + ". O saldo projetado abaixo já considera isso."));
     chaves.forEach(function (k) {
-      var partes = k.split("|"), d = partes[0], tipo = partes[1], nome = partes.slice(2).join("|");
-      var rotulo = nome + " — " + (tipo === "p" ? "a pagar" : "a receber") + " " +
-        (d === "*" ? "(todos os dias)" : d.slice(0, 5)) + "  ✕";
+      var x = partes(k);
+      var rotulo = x.n + " — " + (x.t === "p" ? "a pagar" : "a receber") + " " +
+        (x.d === "*" ? "(todos os dias)" : x.d.slice(0, 5)) + "  ✕";
       resumo.appendChild(botao(rotulo, "chip", function () { delete fora[k]; salvar(); atualizar(); }));
     });
-    resumo.appendChild(botao("Voltar tudo para a conta", "tudo", function () { fora = {}; salvar(); atualizar(); }));
+    movidos.forEach(function (k) {
+      var x = partes(k), para = mover[k].para;
+      var rotulo = x.n + " — " + (x.t === "p" ? "a pagar" : "a receber") + " R$ " + fmt.format(valorMovido(k)) + ": " +
+        x.d.slice(0, 5) + " → " + para.slice(0, 5) + (ord(para) > ord(ultimo) ? " (depois do período)" : "") +
+        (datas[x.d] ? "" : " (ainda em aberto no Omie)") + "  ✕";
+      resumo.appendChild(botao(rotulo, "chip", function () { delete mover[k]; salvar(); atualizar(); }));
+    });
+    resumo.appendChild(botao("Desfazer tudo", "tudo", function () { fora = {}; mover = {}; salvar(); atualizar(); }));
   }
 
   function atualizar() {
     var ajuste = 0, totP = 0, totR = 0;
+    Array.prototype.forEach.call(tab.querySelectorAll(".list-row.vindo"), function (r) { r.remove(); });
+    Object.keys(mover).forEach(function (k) {
+      var x = partes(k);
+      if (datas[mover[k].para] && !estaFora(x.d, x.t, x.n)) linhaVinda(k);
+    });
     linhas.forEach(function (tr) {
-      var data = tr.getAttribute("data-dia"), d = dados[data] || {p: [], r: []};
-      var exP = 0, exR = 0;
-      d.p.forEach(function (it) { if (estaFora(data, "p", it[0])) exP += it[1]; });
-      d.r.forEach(function (it) { if (estaFora(data, "r", it[0])) exR += it[1]; });
-      ajuste += exP - exR;
-      totP += exP;
-      totR += exR;
+      var data = tr.getAttribute("data-dia"), d = itensDia(data);
+      var sai = {p: 0, r: 0}, entra = {p: 0, r: 0};
+      ["p", "r"].forEach(function (t) {
+        d[t].forEach(function (it) {
+          if (it[4]) entra[t] += it[1];
+          else if (!it[3]) sai[t] += it[1];
+        });
+        ((dados[data] || {})[t] || []).forEach(function (it) {
+          if (!estaFora(data, t, it[0])) return;
+          if (t === "p") totP += it[1]; else totR += it[1];
+        });
+      });
+      ajuste += sai.p - entra.p - sai.r + entra.r;
       var cp = tr.querySelector(".cp"), cr = tr.querySelector(".cr"), cs = tr.querySelector(".cs");
       var saldo = num(cs.getAttribute("data-base")) + ajuste;
-      [[cp, num(cp.getAttribute("data-base")) - exP], [cr, num(cr.getAttribute("data-base")) - exR], [cs, saldo]].forEach(function (x) {
+      [[cp, num(cp.getAttribute("data-base")) - sai.p + entra.p],
+       [cr, num(cr.getAttribute("data-base")) - sai.r + entra.r], [cs, saldo]].forEach(function (x) {
         var txt = fmt.format(Math.abs(x[1]) < 0.005 ? 0 : x[1]);
         x[0].setAttribute("data-orig", txt);
         x[0].textContent = txt;
       });
       cs.classList.toggle("neg", saldo < -0.005);
       if (saldo < -0.005) tr.setAttribute("data-neg", "1"); else tr.removeAttribute("data-neg");
+      tr.classList.toggle("recebeu", entra.p > 0 || entra.r > 0);
     });
     caixas.forEach(function (c) {
-      var dentro = !estaFora(c.data, c.tipo, c.nome);
-      c.cx.checked = dentro;
-      c.row.classList.toggle("fora", !dentro);
+      var saiu = estaFora(c.data, c.tipo, c.nome), mudou = movido(c.data, c.tipo, c.nome);
+      c.cx.checked = !(saiu || mudou);
+      c.row.classList.toggle("fora", saiu || mudou);
+      c.row.classList.toggle("movido", mudou);
+      c.nota.hidden = !mudou;
+      c.nota.textContent = mudou ? "movido para " + mover[chave(c.data, c.tipo, c.nome)].para.slice(0, 5) : "";
     });
     paineis.forEach(function (p) {
-      var soma = 0, algumFora = false;
-      Array.prototype.forEach.call(p.querySelectorAll(".list-row"), function (r) {
-        if (r.classList.contains("fora")) { algumFora = true; return; }
+      var soma = 0, n = 0, todas = p.querySelectorAll(".list-row");
+      Array.prototype.forEach.call(todas, function (r) {
+        if (r.classList.contains("fora")) return;
         soma += num(r.querySelector(".val").textContent);
+        var cat = r.querySelector(".cat");
+        n += titulos(cat ? cat.textContent : "");
       });
-      var span = p.querySelectorAll(".painel-head span")[1];
-      if (p._orig === undefined) p._orig = p._val;
-      p._val = algumFora ? fmt.format(soma) : p._orig;
-      span.textContent = p._val;
+      var vazio = p.querySelector(".list-empty:not(.filtro-vazio)");
+      if (vazio) vazio.hidden = todas.length > 0;
+      p._tit = p._base + (todas.length ? " · " + n + " título(s)" : "");
+      p._val = todas.length ? fmt.format(soma) : "—";
+      var spans = p.querySelectorAll(".painel-head span");
+      spans[0].textContent = p._tit;
+      spans[1].textContent = p._val;
     });
     montarResumo(totP, totR);
     if (campo.value.trim()) campo.dispatchEvent(new Event("input"));
@@ -972,8 +1176,7 @@ JS_ESCOLHA = r"""
 
   // com um nome digitado no filtro: tirar (ou voltar) esse nome em todos os dias
   function doFiltro() {
-    var tokens = norm(campo.value).trim().split(/\s+/), achados = [];
-    var visto = {};
+    var tokens = norm(campo.value).trim().split(/\s+/), achados = [], visto = {};
     Object.keys(dados).forEach(function (d) {
       ["p", "r"].forEach(function (t) {
         dados[d][t].forEach(function (it) {
@@ -1009,6 +1212,50 @@ JS_ESCOLHA = r"""
   limpar.addEventListener("click", mostrarBotoes);
   mostrarBotoes();
   atualizar();
+})();
+"""
+
+# Borderô: caixinha para ir marcando o que ja foi aprovado no banco. De proposito NAO guarda nada: ao
+# atualizar a pagina as marcas somem (pedido do Chico, 2026-12-30), para nao parecer registro de aprovacao.
+JS_BORDERO = r"""
+(function () {
+  var tab = document.querySelector("table.bordero");
+  if (!tab) return;
+  var itens = Array.prototype.filter.call(tab.querySelectorAll("tbody tr"), function (tr) {
+    return !tr.className && tr.cells.length === 5;
+  });
+  if (!itens.length) return;
+  var fmt = new Intl.NumberFormat("pt-BR", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  function num(s) { return parseFloat(String(s).replace(/\./g, "").replace(",", ".")) || 0; }
+  var resumo = document.createElement("div");
+  resumo.className = "bordero-resumo";
+  resumo.setAttribute("aria-live", "polite");
+  tab.parentNode.insertBefore(resumo, tab);
+  var caixas = [];
+  function contar() {
+    var n = 0, feito = 0, total = 0;
+    itens.forEach(function (tr, i) {
+      var v = num(tr.cells[4].textContent), ok = caixas[i].checked;
+      total += v;
+      if (ok) { n++; feito += v; }
+      tr.classList.toggle("ok", ok);
+    });
+    resumo.textContent = "Marcados: " + n + " de " + itens.length + " · R$ " + fmt.format(feito) +
+      " · falta R$ " + fmt.format(Math.abs(total - feito) < 0.005 ? 0 : total - feito) + " (as marcas somem ao atualizar a página)";
+  }
+  itens.forEach(function (tr) {
+    var cx = document.createElement("input");
+    cx.type = "checkbox";
+    cx.className = "aprovado";
+    cx.autocomplete = "off";
+    cx.checked = false;
+    cx.setAttribute("aria-label", "Aprovado: " + tr.cells[2].textContent + " " + tr.cells[4].textContent);
+    tr.cells[0].insertBefore(cx, tr.cells[0].firstChild);
+    caixas.push(cx);
+  });
+  // "contar" mexe na classe da linha: os itens ja foram escolhidos acima, antes de ganharem classe
+  caixas.forEach(function (cx) { cx.addEventListener("change", contar); });
+  contar();
 })();
 """
 
@@ -1240,7 +1487,7 @@ TEMPLATE = """<!doctype html>
   </div>
 
   <div class="section-title">Situação consolidada do grupo (acumulada)</div>
-  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber. Para ver só um cliente ou fornecedor, digite o nome no campo abaixo (o <b>%</b> vale por qualquer texto: <i>bh%contagem</i>). Desmarque a caixinha de um lançamento para tirá-lo da conta (vale só neste navegador; não muda nada no Omie).</p>
+  <p class="dica">Clique em um dia para ver os fornecedores e clientes a pagar e a receber. Para ver só um cliente ou fornecedor, digite o nome no campo abaixo (o <b>%</b> vale por qualquer texto: <i>bh%contagem</i>). Desmarque a caixinha de um lançamento para tirá-lo da conta (vale só neste navegador; não muda nada no Omie). Em <b>mudar data</b> você joga o lançamento para outro dia.</p>
   <div class="filtro" id="filtro-barra" hidden>
     <input id="filtro-nome" type="search" placeholder="Filtrar por cliente ou fornecedor… (% = qualquer texto)" autocomplete="off" aria-label="Filtrar por cliente ou fornecedor">
     <button type="button" id="filtro-limpar">Limpar</button>
@@ -1628,7 +1875,7 @@ def gerar(saida=SAIDA_PADRAO, horizonte_dias=HORIZONTE_DIAS, codigos_banco=None,
         linhas_atrasados=linhas_atrasados,
         dados_filtro_atraso=dados_filtro_atraso,
         css_extra=CSS_EXTRA,
-        js_toggle=JS_TOGGLE + JS_PAINEIS + JS_FILTRO + JS_ESCOLHA + JS_FILTRO_ATRASO,
+        js_toggle=JS_TOGGLE + JS_PAINEIS + JS_FILTRO + JS_ESCOLHA + JS_FILTRO_ATRASO + JS_BORDERO,
         linhas_bordero=_linhas_bordero(bordero_pagar),
         linhas_divergencias=linhas_divergencias,
     )
